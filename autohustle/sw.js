@@ -1,0 +1,7 @@
+const C="autohustle-pwa-v1";const SHELL=["./", "./index.html", "./manifest.webmanifest", "./icons/icon-192.png", "./icons/icon-512.png", "./fleet-config.json", "./assets/esm-CDK1oWr5.js", "./assets/esm-D4brUsGg.js", "./assets/esm-DIEVUxY7.js", "./assets/esm-fE-E_HmL.js", "./assets/googleAuth-BR2vTPr3.js", "./assets/html2canvas-QSKoSbRD.js", "./assets/index-cZEVJtv2.js", "./assets/index-rASoYajh.css", "./assets/index.es-DaqNRZUy.js", "./assets/index.esm-C0nj842M.js", "./assets/purify.es-Dqk5qvad.js", "./assets/web-B91Uuwfg.js", "./assets/web-BcP_u4DY.js", "./assets/web-BxqSwNQN.js", "./assets/web-C-WiMwIi.js", "./assets/web-DB70pUxA.js"];
+self.addEventListener("install",e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()))});
+self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==C).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});
+self.addEventListener("fetch",e=>{const u=new URL(e.request.url);
+if(e.request.method!=="GET"||u.origin!==location.origin)return;
+if(e.request.mode==="navigate"){e.respondWith(fetch(e.request).then(r=>{const c=r.clone();caches.open(C).then(x=>x.put("./index.html",c));return r}).catch(()=>caches.match("./index.html")));return}
+e.respondWith(caches.match(e.request).then(h=>h||fetch(e.request).then(r=>{if(r.ok){const c=r.clone();caches.open(C).then(x=>x.put(e.request,c))}return r})))});
