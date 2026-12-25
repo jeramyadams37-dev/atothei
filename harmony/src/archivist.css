@@ -1,0 +1,209 @@
+/* Harmony archivist tab — all classes prefixed arc- to avoid collisions.
+   Palette follows the app: dark bg #071018, warm amber accent #f2b544. */
+
+/* Fixed-column layout (mirrors .dm-thread in styles.css): the view fills the
+   .wrap content box — 100dvh minus .wrap's top padding (14px + safe-area) and
+   118px bottom padding that clears the fixed nav — the portrait stage stays
+   fixed at top, the message list is the single internal scroll region, and
+   the chips + composer stay fixed at the bottom of the column. */
+.arc-wrap {
+  max-width: 880px; margin: 0 auto;
+  display: flex; flex-direction: column;
+  height: calc(100dvh - 132px - env(safe-area-inset-top));
+  min-height: 0;
+}
+
+/* ---------- portrait stage ---------- */
+.arc-stage {
+  position: relative;
+  overflow: hidden;
+  flex: 0 0 auto;
+  text-align: center;
+  border-radius: 26px;
+  padding: 14px 14px 10px;
+  margin: 0 0 10px;
+  border: 1px solid rgba(242, 181, 68, .28);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, .55), inset 0 1px 0 rgba(255, 233, 189, .08);
+  background: linear-gradient(180deg, #16283e, #071018);
+  transition: background .4s ease;
+}
+/* Lit-stage glow behind the portrait — a soft radial that blends into the
+   stage/page background so the portrait feels lit and framed, not pasted.
+   Intensifies while she speaks (see the [src*=speaking] rules below). */
+.arc-stage::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(340px 250px at 50% 34%, rgba(242, 181, 68, .30), rgba(242, 181, 68, .08) 55%, transparent 72%);
+  transition: opacity var(--dur, 200ms) ease, background .4s ease;
+}
+.arc-stage > * { position: relative; z-index: 1; }
+.arc-stage:has(.arc-portrait[src*="speaking"])::before {
+  background: radial-gradient(380px 280px at 50% 34%, rgba(242, 181, 68, .45), rgba(242, 181, 68, .12) 55%, transparent 74%);
+}
+.arc-stage.backdrop-library { background: radial-gradient(700px 320px at 50% -10%, rgba(242, 181, 68, .35), transparent 65%), linear-gradient(180deg, #2a1f0d, #14100a 60%, #071018); }
+.arc-stage.backdrop-garden  { background: radial-gradient(700px 320px at 50% -10%, rgba(57, 194, 165, .32), transparent 65%), linear-gradient(180deg, #0d2a24, #0a1a16 60%, #071018); }
+.arc-stage.backdrop-dusk    { background: radial-gradient(700px 320px at 50% -10%, rgba(155, 126, 222, .35), transparent 65%), linear-gradient(180deg, #241733, #160f24 60%, #071018); }
+.arc-stage.backdrop-plain   { background: #071018; }
+
+.arc-portrait {
+  width: min(46vw, 190px);
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 50%;
+  border: 3px solid #f2b544;
+  box-shadow: 0 0 0 6px rgba(242, 181, 68, .15), 0 0 42px rgba(242, 181, 68, .45), 0 14px 30px rgba(0, 0, 0, .5);
+  animation: arc-bob 5s ease-in-out infinite;
+  /* Frames swap via img.src in setMode() — a src swap cannot crossfade on a
+     single <img>, so the polish is in the frame/glow: filter + shadow ease
+     between frames so swaps land softly instead of snapping. */
+  transition: box-shadow .45s ease, filter .45s ease;
+}
+/* Speaking state: archivist.js exposes mode ONLY through the frame filename
+   (setMode sets img.src = FRAMES[mode]; no class/data attribute exists), so
+   the speaking ring/glow pulse keys off the src attribute — no JS change. */
+.arc-portrait[src*="speaking"] {
+  animation: arc-bob 5s ease-in-out infinite, arc-speak-pulse 1.8s ease-in-out infinite;
+  filter: brightness(1.05) saturate(1.05);
+}
+.arc-portrait[src*="thinking"] { filter: brightness(.97) saturate(.96); }
+.arc-portrait[src*="laugh"] { filter: brightness(1.06) saturate(1.08); }
+@keyframes arc-speak-pulse {
+  0%, 100% { box-shadow: 0 0 0 6px rgba(242, 181, 68, .18), 0 0 42px rgba(242, 181, 68, .45), 0 14px 30px rgba(0, 0, 0, .5); }
+  50% { box-shadow: 0 0 0 10px rgba(242, 181, 68, .30), 0 0 64px rgba(242, 181, 68, .65), 0 14px 30px rgba(0, 0, 0, .5); }
+}
+@keyframes arc-bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-6px); }
+}
+.arc-status {
+  margin-top: 10px;
+  color: #ffd98a;
+  font-style: italic;
+  font-size: .95rem;
+  min-height: 1.3em;
+}
+.arc-settings {
+  display: flex; flex-wrap: wrap; gap: 8px; justify-content: center;
+  margin-top: 10px;
+}
+/* Backdrop/voice controls live in a collapsible row inside the stage so the
+   fixed column keeps its height for the message list; one tap reopens them. */
+.arc-settings-details { margin-top: 8px; }
+.arc-settings-details summary {
+  cursor: pointer; color: #ffd98a; font-size: .85rem;
+  min-height: 32px; display: inline-flex; align-items: center;
+  list-style-position: inside;
+}
+
+/* ---------- chips & buttons ---------- */
+.arc-chip {
+  border-radius: 999px;
+  padding: 8px 14px;
+  min-height: var(--chip-h, 48px);
+  transition: transform var(--dur, 200ms) var(--ease, ease), background var(--dur, 200ms) ease, border-color var(--dur, 200ms) ease;
+  font-size: .85rem;
+  background: rgba(5, 14, 24, .55);
+  border: 1px solid rgba(242, 181, 68, .28);
+  color: #fff7e8;
+  box-shadow: none;
+}
+.arc-chip.arc-on {
+  background: linear-gradient(180deg, #ffd98a, #f2b544);
+  color: #2a1a00; font-weight: 800; border-color: #ffe2a8;
+}
+.arc-btn {
+  border-radius: var(--radius-btn, 16px);
+  padding: 12px 16px;
+  min-height: var(--btn-h, 48px);
+  transition: transform var(--dur, 200ms) var(--ease, ease), background var(--dur, 200ms) ease, border-color var(--dur, 200ms) ease, opacity var(--dur, 200ms) ease;
+  border: 1px solid rgba(242, 181, 68, .28);
+  background: linear-gradient(180deg, #243c59, #16283e);
+  color: #fff7e8;
+}
+.arc-btn.arc-primary {
+  background: linear-gradient(180deg, #ffd98a, #f2b544);
+  color: #2a1a00; font-weight: 800; border-color: #ffe2a8;
+}
+.arc-btn.arc-ghost { background: transparent; border-style: dashed; color: #ffd98a; }
+.arc-btn:disabled { opacity: .6; }
+.arc-chip:active, .arc-btn:active { transform: scale(.98); }
+.arc-mic { min-width: 52px; }
+
+/* ---------- chat ---------- */
+.arc-chat { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.arc-list {
+  display: flex; flex-direction: column;
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 4px 2px 8px;
+  scroll-behavior: smooth;
+}
+.arc-msg { display: flex; margin: 5px 0; }
+.arc-msg.arc-me { justify-content: flex-end; }
+.arc-bubble {
+  max-width: 84%;
+  padding: 11px 15px;
+  border-radius: 18px;
+  line-height: 1.45;
+  background: #1b2f47;
+  border: 1px solid rgba(242, 181, 68, .28);
+  color: #fff7e8;
+  overflow-wrap: anywhere;
+}
+.arc-me .arc-bubble { background: linear-gradient(180deg, #7a5514, #5c3f0d); border-bottom-right-radius: 6px; }
+.arc-her .arc-bubble { border-bottom-left-radius: 6px; }
+.arc-who {
+  display: block;
+  font-size: .72rem; font-weight: 800; letter-spacing: .04em;
+  color: #f2b544; text-transform: uppercase; margin-bottom: 3px;
+}
+.arc-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; flex: 0 0 auto; }
+.arc-composer { display: flex; gap: 8px; align-items: stretch; flex: 0 0 auto; }
+.arc-composer input {
+  flex: 1; min-width: 0;
+  background: rgba(5, 14, 24, .85);
+  border: 1px solid rgba(242, 181, 68, .28);
+  border-radius: 14px; padding: 13px; margin: 0;
+  color: #fff7e8;
+}
+.arc-composer input:focus { outline: 2px solid #f2b544; outline-offset: 1px; }
+
+/* ---------- memory draft card ---------- */
+.arc-draft {
+  background: linear-gradient(180deg, rgba(42, 31, 13, .95), rgba(20, 16, 10, .95));
+  border: 1px dashed #f2b544;
+  border-radius: var(--radius-card, 22px);
+  padding: var(--pad-card, 17px);
+  margin: var(--gap-card, 13px) 0;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .38);
+}
+.arc-draft-tag { color: #ffd98a; font-weight: 800; margin-bottom: 8px; }
+.arc-draft label { display: block; color: #d8cbae; font-size: .9rem; font-family: system-ui, sans-serif; }
+.arc-draft input, .arc-draft select, .arc-draft textarea {
+  width: 100%;
+  background: rgba(5, 14, 24, .85);
+  border: 1px solid rgba(242, 181, 68, .28);
+  border-radius: 14px; padding: 12px; margin: 6px 0 12px;
+  color: #fff7e8; font-family: system-ui, sans-serif;
+}
+.arc-draft input:focus, .arc-draft select:focus, .arc-draft textarea:focus { outline: 2px solid #f2b544; outline-offset: 1px; }
+.arc-draft-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.arc-draft-note { color: #d8cbae; font-size: .85rem; margin-top: 8px; }
+
+@media (max-width: 560px) {
+  .arc-portrait { width: min(42vw, 160px); }
+  .arc-bubble { max-width: 90%; }
+}
+
+/* ===== Stream E: typing indicator + reduced motion ===== */
+.arc-typing{display:inline-flex;gap:5px;align-items:center;min-height:1.45em}
+.arc-typing span{width:8px;height:8px;border-radius:50%;background:#ffd98a;display:inline-block;animation:arc-typing-dot 1.2s ease-in-out infinite}
+.arc-typing span:nth-child(2){animation-delay:.15s}
+.arc-typing span:nth-child(3){animation-delay:.3s}
+@keyframes arc-typing-dot{0%,60%,100%{transform:translateY(0);opacity:.45}30%{transform:translateY(-4px);opacity:1}}
+@media (prefers-reduced-motion: reduce){
+  html{scroll-behavior:auto}
+  .arc-portrait{animation:none}
+  .arc-list{scroll-behavior:auto}
+  .arc-typing span{animation:none}
+  .arc-stage,.arc-stage::before,.arc-portrait,.arc-chip,.arc-btn{transition:none}
+  *,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important;scroll-behavior:auto !important}
+}

@@ -1,0 +1,25 @@
+// AI storyteller — bring your own Gemini key. The key is stored only on this
+// device (settings), never in the repo and never sent anywhere except Google.
+export async function draftStory({ key, memberName, title, words }) {
+  if (!key) {
+    // Offline keepsake template so the feature still works with no key.
+    return {
+      title: title || `A moment with ${memberName}`,
+      story: `${words.trim()}\n\nThat's the ${memberName} we want to remember from this day — kept safe in our family vault, exactly as it happened.`,
+      offline: true,
+    };
+  }
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(key)}`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contents: [{ parts: [{ text:
+        `Turn these plain family notes into a warm, short keepsake story (120-180 words). ` +
+        `Keep every fact, invent nothing. Reply as JSON {"title":"...","story":"..."}. ` +
+        `Person: ${memberName}. Title hint: ${title || '(none)'}. Notes: ${words}` }] }] }) });
+  if (!res.ok) throw new Error('Gemini request failed (' + res.status + '). Check your key.');
+  const data = await res.json();
+  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const m = text.match(/\{[\s\S]*\}/);
+  if (!m) throw new Error('AI reply could not be read — your words are untouched.');
+  return JSON.parse(m[0]);
+}
