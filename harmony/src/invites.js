@@ -38,6 +38,14 @@ export function mintCode(random = Math.random) {
   return `HARMONY-${group(4)}-${group(4)}`;
 }
 
+/* The public web address of this app. Inside the Android app the page's
+   own origin is https://localhost — dead on any other phone — so invite
+   links shared from the app are built on the public address instead. */
+export const PUBLIC_APP_URL = 'https://jeramyadams37-dev.github.io/atothei/harmony/';
+export function shareBase(here) {
+  return /localhost|127\.0\.0\.1/.test(String(here || '')) ? PUBLIC_APP_URL : here;
+}
+
 /* Shareable link form: <app base>#join=HARMONY-XXXX-XXXX */
 export function inviteLink(baseUrl, code) {
   const base = String(baseUrl || '').split('#')[0];

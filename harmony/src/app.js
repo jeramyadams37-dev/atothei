@@ -8,7 +8,7 @@ import { digestWindow, buildDigest, digestScript, digestToHtml } from './digest.
 import { buildArchiveFiles, zipStore, archiveFilename } from './archive.js';
 import { NOTIF_PRIMER_TEXT, primeThenRequest, getPermissionState, scheduleFamilyReminders, scheduleDigestNudge, notifyNow, initPushTokenCapture } from './notify.js';
 import { saveOrShareFile } from './files.js';
-import { createInvite, lookupInvite, redeemInvite, revokeInvite, inviteLink, codeFromLocation, normalizeCode } from './invites.js';
+import { createInvite, lookupInvite, redeemInvite, revokeInvite, inviteLink, shareBase, codeFromLocation, normalizeCode } from './invites.js';
 import { seedFamily, migrateExport, SEED_FAMILY_ID } from './seed.js';
 
 /* ---------- store boot: cloud if Firebase config exists, else local ---------- */
@@ -882,7 +882,7 @@ function familyView() {
     <label>For an existing profile (optional)</label><select id="invForMember"><option value="">New person — create a profile</option>
     ${state.members.filter(m => !m.pinHash && !m.memorial).map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select>
     <button class="primary" id="invCreate">Create invite code</button>
-    ${state.invites.filter(i => !i.revoked).map(i => { const link = inviteLink(location.origin + location.pathname, i.code);
+    ${state.invites.filter(i => !i.revoked).map(i => { const link = inviteLink(shareBase(location.origin + location.pathname), i.code);
       return `<p><code>${esc(i.code)}</code> for ${esc(i.name || 'family')} ${i.usedBy ? '(joined)' : `<button data-revoke="${i.id}">Revoke</button>`}</p>
       <div class="row"><input class="grow" readonly value="${esc(link)}"><button data-copy-link="${esc(link)}">Copy link</button></div>`; }).join('')}</div>`
   : `<div class="card"><b>Invite family</b>
