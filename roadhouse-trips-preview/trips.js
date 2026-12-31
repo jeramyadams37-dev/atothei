@@ -1,0 +1,471 @@
+/* RoadHouse Trips — GPS trip logger (mileage + IRS deduction).
+   Additive injected script, bundle untouched — same pattern as
+   sharing.js / overlay-link.js. Engine: trip-engine.js
+   (window.TripEngine), ported from Jeramy's own Trip Toggle code.
+
+   Data model is HIS, verbatim: points live in localStorage
+   "trip_toggle_points_v1" as {time ISO, lat, lon}; businesses in
+   "trip_toggle_biz_v1" (defaults: his 4 Springfield stops).
+   Dwell-spot names + the tracking flag live in "roadhouse.trips.v1".
+   EVERYTHING stays on this phone — trips, miles and tax figures
+   are never sent anywhere (same rule as the rest of RoadHouse).
+
+   Logging goes through the TripTracker adapter below. This build's
+   adapter is the interim web logger (geolocation.watchPosition,
+   his options). The native Capacitor background-geolocation
+   bridge is a later step: it only replaces TripTracker's
+   start/stop internals; the engine and this UI stay as they are. */
+(function () {
+  "use strict";
+  var E = window.TripEngine;
+  if (!E) return;
+  var POINTS_KEY = "trip_toggle_points_v1";
+  var BIZ_KEY = "trip_toggle_biz_v1";
+  var META_KEY = "roadhouse.trips.v1";
+
+  /* ---------------- storage (his model) ---------------- */
+  function lsJson(k, dflt) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : dflt; } catch (e) { return dflt; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  var points = lsJson(POINTS_KEY, []);
+  if (!Array.isArray(points)) points = [];
+  var businesses = lsJson(BIZ_KEY, null);
+  if (!Array.isArray(businesses) || !businesses.length)
+    businesses = E.DEFAULT_BIZ.map(function (b) { return { name: b.name, lat: b.lat, lon: b.lon, radiusMi: b.radiusMi }; });
+  var meta = lsJson(META_KEY, { namedSpots: [], tracking: false });
+  if (!meta || !Array.isArray(meta.namedSpots)) meta = { namedSpots: [], tracking: false };
+  function savePoints() { lsSet(POINTS_KEY, points); }
+  function saveBiz() { lsSet(BIZ_KEY, businesses); }
+  function saveMeta() { lsSet(META_KEY, meta); }
+
+  /* Derived days, cached on a points signature. */
+  var daysCache = null, daysSig = "";
+  function getDays() {
+    var sig = points.length + "|" + (points.length ? points[points.length - 1].time : "");
+    if (daysCache && sig === daysSig) return daysCache;
+    var eng = points.map(function (p) { return { lat: p.lat, lon: p.lon, t: Date.parse(p.time) }; })
+      .filter(function (p) { return isFinite(p.t); });
+    daysCache = E.processPoints(eng).days;
+    daysSig = sig;
+    return daysCache;
+  }
+
+  /* ---------------- TripTracker adapter ----------------
+     start(onPoint) / stop() / isOn(). The native background
+     plugin bridge replaces ONLY this object's internals. */
+  var gpsErr = "";
+  var TripTracker = {
+    _watchId: null, _onPoint: null,
+    start: function (onPoint) {
+      this._onPoint = onPoint;
+      if (this._watchId != null) return true;
+      if (!navigator.geolocation) { gpsErr = "Geolocation unavailable"; return false; }
+      var self = this;
+      this._watchId = navigator.geolocation.watchPosition(function (pos) {
+        gpsErr = "";
+        if (self._onPoint) self._onPoint({ lat: pos.coords.latitude, lon: pos.coords.longitude, t: pos.timestamp || Date.now() });
+      }, function (e) { gpsErr = "GPS: " + e.message; if (self._onPoint) self._onPoint(null); },
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
+      return true;
+    },
+    stop: function () {
+      if (this._watchId != null && navigator.geolocation) navigator.geolocation.clearWatch(this._watchId);
+      this._watchId = null;
+    },
+    isOn: function () { return this._watchId != null; }
+  };
+  window.TripTracker = TripTracker;
+
+  function onPoint(p) {
+    if (!p) { renderStatus(); return; }
+    // His logger stores every fix; the engine dedups at read time.
+    points.push({ time: new Date(p.t).toISOString(), lat: p.lat, lon: p.lon });
+    savePoints();
+    if (panelOpen) render();
+  }
+  function setTracking(on) {
+    meta.tracking = !!on;
+    if (on) TripTracker.start(onPoint); else TripTracker.stop();
+    saveMeta();
+    render();
+  }
+
+  /* ---------------- helpers ---------------- */
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function hm(ts) { var d = new Date(ts); return pad2(d.getHours()) + ":" + pad2(d.getMinutes()); }
+  function money(n) { return "$" + n.toFixed(2); }
+  function dayLabel(k) {
+    var p = k.split("-");
+    return new Date(+p[0], +p[1] - 1, +p[2]).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+  }
+  function shiftKey(k, mode, dir) {
+    var p = k.split("-"), y = +p[0], m = +p[1], d = +p[2];
+    var dt = mode === "day" ? new Date(y, m - 1, d + dir) : mode === "month" ? new Date(y, m - 1 + dir, 1) : new Date(y + dir, 0, 1);
+    return dt.getFullYear() + "-" + pad2(dt.getMonth() + 1) + "-" + pad2(dt.getDate());
+  }
+  function periodOf(k, mode) { return mode === "day" ? k : mode === "month" ? k.slice(0, 7) : k.slice(0, 4); }
+  function periodLabel(k, mode) {
+    var p = k.split("-");
+    if (mode === "day") return dayLabel(k);
+    if (mode === "month") return new Date(+p[0], +p[1] - 1, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    return p[0];
+  }
+  function totalsFor(period, mode) {
+    var days = getDays(), t = { trips: 0, miles: 0, deduction: 0, days: [] };
+    Object.keys(days).sort().forEach(function (k) {
+      if (periodOf(k, mode) !== period) return;
+      var d = days[k], dm = 0, dd = 0;
+      d.trips.forEach(function (tr) { dm += tr.miles; dd += tr.deduction; });
+      t.trips += d.trips.length; t.miles += dm; t.deduction += dd;
+      t.days.push({ key: k, trips: d.trips.length, miles: dm, deduction: dd });
+    });
+    t.miles = Math.round(t.miles * 100) / 100;
+    t.deduction = Math.round(t.deduction * 100) / 100;
+    return t;
+  }
+  function bizHitsForPeriod(period, mode) {
+    var hits = {};
+    points.forEach(function (p) {
+      var t = Date.parse(p.time);
+      if (!isFinite(t)) return;
+      if (periodOf(E.dateKey(t), mode) !== period) return;
+      var b = E.matchBusiness(p.lat, p.lon, businesses);
+      if (b) hits[b] = true;
+    });
+    return Object.keys(hits);
+  }
+  function nameFor(lat, lon) {
+    var best = null, bestD = 1e9;
+    meta.namedSpots.forEach(function (n) {
+      var d = E.distM(n, { lat: lat, lon: lon });
+      if (d <= 100 && d < bestD) { bestD = d; best = n; }
+    });
+    return best ? best.name : null;
+  }
+  function spotLabel(lat, lon, clusters) {
+    var biz = E.matchBusiness(lat, lon, businesses);
+    if (biz) return biz;
+    var nm = nameFor(lat, lon);
+    if (nm) return nm;
+    for (var i = 0; i < clusters.length; i++)
+      if (E.distM(clusters[i], { lat: lat, lon: lon }) <= 100) return "Dwell Spot #" + clusters[i].id;
+    return "Dwell Spot";
+  }
+  function nameSpot(lat, lon) {
+    var name = window.prompt("Name this spot (e.g. Walmart Springfield):", nameFor(lat, lon) || "");
+    if (name == null) return;
+    name = name.trim();
+    meta.namedSpots = meta.namedSpots.filter(function (n) { return E.distM(n, { lat: lat, lon: lon }) > 100; });
+    if (name) meta.namedSpots.push({ lat: lat, lon: lon, name: name });
+    saveMeta(); render();
+  }
+
+  /* ---------------- exports ---------------- */
+  function download(name, text) {
+    var blob = new Blob([text], { type: "text/csv" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 400);
+  }
+  /* His export, verbatim format: every stored point with the
+     business it falls in ("" when none). */
+  function exportPointsCsv() {
+    var rows = ["time,lat,lon,business"];
+    points.forEach(function (p) {
+      rows.push(p.time + "," + p.lat + "," + p.lon + ",\"" + E.matchBusiness(p.lat, p.lon, businesses) + "\"");
+    });
+    download("trip_toggle_export.csv", rows.join("\n"));
+  }
+  /* Per-trip mileage report (the brief's addition). */
+  function exportTripsCsv() {
+    var days = getDays(), lines = ["date,start,end,miles,rate,deduction"], tm = 0, td = 0;
+    Object.keys(days).sort().forEach(function (k) {
+      days[k].trips.forEach(function (tr) {
+        lines.push([tr.date, hm(tr.startTs), hm(tr.endTs), tr.miles.toFixed(2), tr.rate.toFixed(3), tr.deduction.toFixed(2)].join(","));
+        tm += tr.miles; td += tr.deduction;
+      });
+    });
+    lines.push(["TOTAL", "", "", tm.toFixed(2), "", td.toFixed(2)].join(","));
+    download("roadhouse-mileage-report.csv", lines.join("\n"));
+  }
+
+  /* ---------------- import (timeline_seed.json) ---------------- */
+  var importMsg = "";
+  function importFile(file) {
+    var rd = new FileReader();
+    rd.onload = function () {
+      try {
+        var seed = JSON.parse(rd.result);
+        var incoming = E.seedToPoints(seed);
+        var seen = {};
+        points.forEach(function (p) { seen[p.time + "|" + p.lat + "|" + p.lon] = true; });
+        var added = 0;
+        incoming.forEach(function (p) {
+          var iso = new Date(p.t).toISOString(), key = iso + "|" + p.lat + "|" + p.lon;
+          if (seen[key]) return;
+          seen[key] = true;
+          points.push({ time: iso, lat: p.lat, lon: p.lon });
+          added++;
+        });
+        points.sort(function (a, b) { return Date.parse(a.time) - Date.parse(b.time); });
+        savePoints();
+        var dayCount = Object.keys(seed).length;
+        importMsg = "Imported " + added + " fixes across " + dayCount + " day" + (dayCount === 1 ? "" : "s") + " — history merged on this phone.";
+        var keys = Object.keys(getDays()).sort();
+        if (keys.length) cursor = keys[keys.length - 1];
+        render();
+      } catch (e) {
+        importMsg = "Import failed: " + e.message;
+        render();
+      }
+    };
+    rd.readAsText(file);
+  }
+
+  /* His "+ Pin Last Fix": name the latest fix as a business. */
+  function pinLastFix() {
+    if (!points.length) { importMsg = "No fixes yet — turn tracking on or import history first."; render(); return; }
+    var last = points[points.length - 1];
+    var name = window.prompt("Business name for this stop:", "Custom Stop");
+    if (!name) return;
+    businesses.push({ name: name, lat: last.lat, lon: last.lon, radiusMi: 0.12 });
+    saveBiz(); render();
+  }
+
+  /* ---------------- UI ---------------- */
+  var panel, body, panelOpen = false;
+  var mode = "day";
+  var cursor = (function () {
+    var keys = Object.keys(getDays()).sort();
+    return keys.length ? keys[keys.length - 1] : E.dateKey(Date.now());
+  })();
+
+  function renderStatus() {
+    var s = document.getElementById("rht-status");
+    if (!s) return;
+    s.textContent = gpsErr || (TripTracker.isOn() ? "Recording (" + points.length + " pts)" : (points.length ? points.length + " pts stored" : "Idle"));
+  }
+
+  function card(title) {
+    var c = el("div", "rht-card");
+    if (title) c.appendChild(el("div", "rht-card-title", title));
+    body.appendChild(c);
+    return c;
+  }
+
+  function render() {
+    if (!body) return;
+    body.innerHTML = "";
+    var days = getDays();
+    var clusters = E.clusterDwells(days);
+
+    /* Tracking */
+    var tc = card(null);
+    var on = TripTracker.isOn();
+    var tbtn = el("button", "rht-toggle " + (on ? "on" : "off"), on ? "Tracking: ON" : "Tracking: OFF");
+    tbtn.onclick = function () { setTracking(!TripTracker.isOn()); };
+    tc.appendChild(tbtn);
+    var st = el("div", "rht-status"); st.id = "rht-status";
+    tc.appendChild(st);
+    tc.appendChild(el("div", "rht-note", "Web logger: records while RoadHouse is open on screen. Background logging arrives with the native update — the switch and your data won't change."));
+    renderStatus();
+
+    /* Rollup */
+    var rc = card(null);
+    var seg = el("div", "rht-seg");
+    ["day", "month", "year"].forEach(function (m) {
+      var b = el("button", "rht-seg-btn" + (mode === m ? " sel" : ""), m === "day" ? "Day" : m === "month" ? "Month" : "Year");
+      b.onclick = function () { mode = m; render(); };
+      seg.appendChild(b);
+    });
+    rc.appendChild(seg);
+    var nav = el("div", "rht-nav");
+    var prev = el("button", "rht-nav-btn", "‹");
+    prev.onclick = function () { cursor = shiftKey(cursor, mode, -1); render(); };
+    var next = el("button", "rht-nav-btn", "›");
+    next.onclick = function () { cursor = shiftKey(cursor, mode, 1); render(); };
+    nav.appendChild(prev);
+    nav.appendChild(el("div", "rht-period", periodLabel(cursor, mode)));
+    nav.appendChild(next);
+    rc.appendChild(nav);
+    var period = periodOf(cursor, mode);
+    var tot = totalsFor(period, mode);
+    var stats = el("div", "rht-stats");
+    [["Miles", tot.miles.toFixed(2)], ["Trips", String(tot.trips)], ["Est. IRS", money(tot.deduction)]].forEach(function (kv) {
+      var s = el("div", "rht-stat");
+      s.appendChild(el("div", "rht-stat-k", kv[0]));
+      s.appendChild(el("div", "rht-stat-v", kv[1]));
+      stats.appendChild(s);
+    });
+    rc.appendChild(stats);
+
+    /* Business highlights for the period (his card) */
+    var bc = card("Business Highlights");
+    var hits = bizHitsForPeriod(period, mode);
+    bc.appendChild(el("div", "rht-line", hits.length ? hits.join(" • ") : "No business stops in selected period."));
+
+    if (mode === "day") {
+      var d = days[cursor];
+      var dc = card(dayLabel(cursor));
+      if (!d || (!d.trips.length && !d.stops.length)) {
+        dc.appendChild(el("div", "rht-line dim", "No trips recorded this day. Import history or turn tracking on."));
+      } else {
+        d.trips.forEach(function (tr, i) {
+          var biz = E.matchBusiness(tr.startLat, tr.startLon, businesses) || E.matchBusiness(tr.endLat, tr.endLon, businesses);
+          var row = el("div", "rht-row");
+          row.appendChild(el("div", "rht-row-main", "Trip " + (i + 1) + " · " + hm(tr.startTs) + " → " + hm(tr.endTs)));
+          row.appendChild(el("div", "rht-row-sub", tr.miles.toFixed(2) + " mi · " + tr.durationMin + " min · " + money(tr.deduction) + " @ $" + tr.rate.toFixed(3) + (biz ? " · " + biz : "")));
+          dc.appendChild(row);
+        });
+        d.stops.forEach(function (s) {
+          var row = el("div", "rht-row");
+          if (s.dwell) {
+            row.appendChild(el("div", "rht-row-main", "📍 " + spotLabel(s.lat, s.lon, clusters)));
+            row.appendChild(el("div", "rht-row-sub", hm(s.startTs) + " → " + hm(s.endTs) + " · " + s.durationMin + " min dwell"));
+            var nb = el("button", "rht-mini", nameFor(s.lat, s.lon) ? "Rename" : "Name this spot");
+            nb.onclick = function () { nameSpot(s.lat, s.lon); };
+            row.appendChild(nb);
+          } else {
+            row.appendChild(el("div", "rht-row-main", "Stop · " + s.durationMin + " min"));
+            row.appendChild(el("div", "rht-row-sub", hm(s.startTs) + " → " + hm(s.endTs)));
+          }
+          dc.appendChild(row);
+        });
+      }
+    } else {
+      var lc = card(mode === "month" ? "Days in " + periodLabel(cursor, mode) : "Days in " + cursor.slice(0, 4));
+      if (!tot.days.length) lc.appendChild(el("div", "rht-line dim", "No trips in this period."));
+      tot.days.forEach(function (dr) {
+        var row = el("button", "rht-dayrow");
+        row.appendChild(el("span", null, dayLabel(dr.key)));
+        row.appendChild(el("span", "rht-dayrow-n", dr.trips + " trips · " + dr.miles.toFixed(1) + " mi · " + money(dr.deduction)));
+        row.onclick = function () { cursor = dr.key; mode = "day"; render(); };
+        lc.appendChild(row);
+      });
+    }
+
+    /* Dwell spots, all time */
+    var sc = card("Dwell Spots");
+    if (!clusters.length) {
+      sc.appendChild(el("div", "rht-line dim", "No dwell spots yet — stops of 10+ minutes land here."));
+    } else {
+      clusters.forEach(function (c) {
+        var row = el("div", "rht-row");
+        row.appendChild(el("div", "rht-row-main", spotLabel(c.lat, c.lon, clusters)));
+        row.appendChild(el("div", "rht-row-sub", c.visits + " visit" + (c.visits === 1 ? "" : "s") + " · " + c.totalMin + " min total · " + c.firstDate + (c.lastDate !== c.firstDate ? " → " + c.lastDate : "")));
+        var nb = el("button", "rht-mini", nameFor(c.lat, c.lon) ? "Rename" : "Name this spot");
+        nb.onclick = function () { nameSpot(c.lat, c.lon); };
+        row.appendChild(nb);
+        sc.appendChild(row);
+      });
+    }
+
+    /* Businesses (his list + pin) */
+    var bz = card("Businesses");
+    businesses.forEach(function (b, idx) {
+      var row = el("div", "rht-row");
+      row.appendChild(el("div", "rht-row-main", b.name));
+      row.appendChild(el("div", "rht-row-sub", b.lat.toFixed(4) + ", " + b.lon.toFixed(4) + " · radius " + (b.radiusMi || 0.12) + " mi"));
+      var del = el("button", "rht-mini danger", "Remove");
+      del.onclick = function () { businesses.splice(idx, 1); saveBiz(); render(); };
+      row.appendChild(del);
+      bz.appendChild(row);
+    });
+    var pin = el("button", "rht-btn ghost", "+ Pin Last Fix as Business");
+    pin.onclick = pinLastFix;
+    bz.appendChild(pin);
+
+    /* Import / export */
+    var ic = card("History & Reports");
+    var imp = el("button", "rht-btn accent", "Import history (timeline_seed.json)");
+    var fileInp = el("input"); fileInp.type = "file"; fileInp.accept = ".json,application/json"; fileInp.style.display = "none";
+    fileInp.onchange = function () { if (fileInp.files && fileInp.files[0]) importFile(fileInp.files[0]); fileInp.value = ""; };
+    imp.onclick = function () { fileInp.click(); };
+    ic.appendChild(imp); ic.appendChild(fileInp);
+    if (importMsg) ic.appendChild(el("div", "rht-line", importMsg));
+    var e1 = el("button", "rht-btn ghost", "Export points CSV (time, lat, lon, business)");
+    e1.onclick = exportPointsCsv;
+    ic.appendChild(e1);
+    var e2 = el("button", "rht-btn ghost", "Export mileage report CSV (per trip)");
+    e2.onclick = exportTripsCsv;
+    ic.appendChild(e2);
+    ic.appendChild(el("div", "rht-note", "Trip data stays on this phone — it is never uploaded."));
+  }
+
+  function mount() {
+    var css = document.createElement("style");
+    css.textContent =
+      "#rht-pill{position:fixed;right:12px;bottom:236px;z-index:9998;padding:10px 14px;border:0;border-radius:999px;background:var(--accent,#ffb02e);color:var(--accent-ink,#1a1408);font-size:15px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,.4);cursor:pointer}" +
+      "#rht-panel{position:fixed;inset:0;z-index:10001;background:var(--bg,#14161a);color:var(--text,#f3ead8);overflow:auto;display:none;font:400 15px/1.45 system-ui,sans-serif}" +
+      "#rht-head{position:sticky;top:0;display:flex;justify-content:space-between;align-items:center;padding:14px 16px;background:var(--surface,#1f232a);border-bottom:1px solid var(--border,#343a44);z-index:2}" +
+      "#rht-head .t{font-family:Oswald,system-ui,sans-serif;font-size:20px;font-weight:600;letter-spacing:.4px}" +
+      "#rht-close{background:none;border:0;color:var(--text,#f3ead8);font-size:24px;cursor:pointer;padding:4px 8px}" +
+      "#rht-body{padding:14px 14px 40px;max-width:720px;margin:0 auto}" +
+      ".rht-card{background:var(--surface,#1f232a);border:1px solid var(--border,#343a44);border-radius:10px;padding:14px;margin-bottom:12px}" +
+      ".rht-card-title{font-family:Oswald,system-ui,sans-serif;font-size:16px;font-weight:600;margin-bottom:8px}" +
+      ".rht-toggle{display:block;width:100%;padding:14px;border:0;border-radius:10px;font-size:17px;font-weight:700;min-height:52px;cursor:pointer}" +
+      ".rht-toggle.on{background:var(--go,#43b581);color:#fff}" +
+      ".rht-toggle.off{background:var(--surface-2,#262b33);color:var(--text,#f3ead8);border:1px solid var(--border,#343a44)}" +
+      ".rht-status{margin-top:8px;font-size:14px;color:var(--dim,#a89a83)}" +
+      ".rht-note{margin-top:8px;font-size:13px;color:var(--dim,#a89a83);line-height:1.4}" +
+      ".rht-seg{display:flex;gap:6px}" +
+      ".rht-seg-btn{flex:1;padding:10px;border-radius:8px;border:1px solid var(--border,#343a44);background:var(--surface-2,#262b33);color:var(--text,#f3ead8);font-size:15px;min-height:44px;cursor:pointer}" +
+      ".rht-seg-btn.sel{background:var(--accent,#ffb02e);color:var(--accent-ink,#1a1408);border-color:var(--accent,#ffb02e);font-weight:700}" +
+      ".rht-nav{display:flex;align-items:center;justify-content:space-between;margin-top:10px}" +
+      ".rht-nav-btn{width:44px;height:44px;border-radius:8px;border:1px solid var(--border,#343a44);background:var(--surface-2,#262b33);color:var(--text,#f3ead8);font-size:22px;cursor:pointer}" +
+      ".rht-period{font-family:Oswald,system-ui,sans-serif;font-size:17px;font-weight:600;text-align:center}" +
+      ".rht-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px}" +
+      ".rht-stat{background:var(--surface-2,#262b33);border:1px solid var(--border,#343a44);border-radius:10px;padding:10px}" +
+      ".rht-stat-k{font-size:11px;text-transform:uppercase;color:var(--dim,#a89a83)}" +
+      ".rht-stat-v{font-size:19px;font-weight:700;margin-top:2px}" +
+      ".rht-line{font-size:14px;line-height:1.4}" +
+      ".rht-line.dim,.rht-row-sub{color:var(--dim,#a89a83)}" +
+      ".rht-row{padding:9px 0;border-bottom:1px solid var(--border,#343a44)}" +
+      ".rht-row:last-child{border-bottom:0}" +
+      ".rht-row-main{font-size:15px;font-weight:600}" +
+      ".rht-row-sub{font-size:13px;margin-top:1px}" +
+      ".rht-mini{margin-top:6px;padding:7px 12px;border-radius:8px;border:1px solid var(--accent,#ffb02e);background:none;color:var(--accent,#ffb02e);font-size:13px;min-height:36px;cursor:pointer}" +
+      ".rht-mini.danger{border-color:var(--warn,#e5484d);color:var(--warn,#e5484d)}" +
+      ".rht-dayrow{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:11px 4px;border:0;border-bottom:1px solid var(--border,#343a44);background:none;color:var(--text,#f3ead8);font-size:15px;cursor:pointer}" +
+      ".rht-dayrow-n{color:var(--dim,#a89a83);font-size:13px}" +
+      ".rht-btn{display:block;width:100%;margin:6px 0;padding:12px;border-radius:10px;font-size:15px;min-height:48px;cursor:pointer;border:1px solid var(--border,#343a44)}" +
+      ".rht-btn.accent{background:var(--accent,#ffb02e);color:var(--accent-ink,#1a1408);border-color:var(--accent,#ffb02e);font-weight:700}" +
+      ".rht-btn.ghost{background:var(--surface-2,#262b33);color:var(--text,#f3ead8)}";
+    document.head.appendChild(css);
+
+    var pill = el("button", null, "🧭 Trips");
+    pill.id = "rht-pill";
+    pill.setAttribute("aria-label", "Trips: GPS mileage logger");
+    panel = el("div"); panel.id = "rht-panel";
+    var head = el("div"); head.id = "rht-head";
+    head.appendChild(el("div", "t", "🧭 Trips"));
+    var x = el("button", null, "✕"); x.id = "rht-close";
+    x.setAttribute("aria-label", "Close Trips");
+    x.onclick = function () { panel.style.display = "none"; panelOpen = false; };
+    head.appendChild(x);
+    body = el("div"); body.id = "rht-body";
+    panel.appendChild(head); panel.appendChild(body);
+    pill.onclick = function () {
+      var open = panel.style.display !== "block";
+      panel.style.display = open ? "block" : "none";
+      panelOpen = open;
+      if (open) render();
+    };
+    document.body.appendChild(pill);
+    document.body.appendChild(panel);
+  }
+
+  function boot() {
+    mount();
+    if (meta.tracking) TripTracker.start(onPoint); // resume web logging
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+  else boot();
+})();

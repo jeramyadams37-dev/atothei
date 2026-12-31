@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoadHouse — Trips preview</title>
+<style>
+  /* RoadHouse light theme tokens — the Trips panel (trips.js) reads
+     these variables; fallbacks inside trips.js are the dark scheme. */
+  :root{
+    --bg:#f6efe0;
+    --surface:#fffaf0;
+    --surface-2:#f0e5cc;
+    --border:#d9c9a3;
+    --text:#2e2318;
+    --dim:#7d6c50;
+    --accent:#9a5700;
+    --accent-ink:#fffaf0;
+    --go:#2e7d46;
+    --warn:#c0392b;
+  }
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--bg);
+    color:var(--text);
+    font:400 15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
+    padding:20px 16px 60px;
+  }
+  .host{max-width:720px;margin:0 auto}
+  .host h1{
+    font-family:Oswald,"Arial Narrow",system-ui,sans-serif;
+    font-size:24px;font-weight:600;letter-spacing:.4px;
+    margin:0 0 6px;color:var(--text);
+  }
+  .host p{margin:0 0 10px;color:var(--dim);font-size:14px}
+  .host .card{
+    background:var(--surface);border:1px solid var(--border);
+    border-radius:10px;padding:14px;margin-top:14px;
+  }
+  .host .card p{color:var(--text)}
+  .host .card p.dim{color:var(--dim)}
+</style>
+</head>
+<body>
+  <div class="host">
+    <h1>RoadHouse — Trips preview</h1>
+    <p>A standalone preview of the RoadHouse Trips feature: GPS mileage
+       logging with IRS deduction totals, exactly as it will appear in
+       the app. The Trips panel opens automatically — tap
+       <strong>🧭 Trips</strong> (bottom right) to reopen it after closing.</p>
+    <div class="card">
+      <p><strong>Try it:</strong> in the Trips panel, use
+         <em>Import history (timeline_seed.json)</em> under
+         “History &amp; Reports” to load trip history, then flip between
+         Day / Month / Year to see rollups, trips, dwell spots and
+         business highlights.</p>
+      <p class="dim">Everything runs on this device — trip data is stored
+         locally in your browser and never uploaded.</p>
+    </div>
+  </div>
+
+  <script src="trip-engine.js"></script>
+  <script src="trips.js"></script>
+  <script>
+    // Open straight into the Trips experience.
+    document.addEventListener("DOMContentLoaded", function () {
+      setTimeout(function () {
+        var pill = document.getElementById("rht-pill");
+        if (pill) pill.click();
+      }, 60);
+    });
+  </script>
+</body>
+</html>

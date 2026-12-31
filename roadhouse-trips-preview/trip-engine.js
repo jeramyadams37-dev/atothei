@@ -1,0 +1,269 @@
+/* RoadHouse Trip Engine — pure on-device GPS trip processing.
+   No network, no storage, no DOM: points in, trips/stops out.
+   Loaded as window.TripEngine in the app; also require()-able in
+   Node for the fixture test (see test-trip-engine.mjs).
+
+   Pipeline (per calendar day, local time):
+     raw fixes -> dedup (drift guard) -> segmentation -> trips + stops
+     stops >= 10 min -> dwell spots (clustered across days by caller)
+
+   Rules ported from Jeramy's own Trip Toggle code
+   (~/trip-toggle-ref/index.html, pasted Dec 31, 2026) — his
+   working logic wins wherever it differs from the original brief:
+   - Dedup (his dedup()): drop a fix only when it is < 5 s after
+     AND < 0.01 mi from the previous KEPT fix.
+   - Segmentation (his rule): a new trip starts when the gap
+     between consecutive fixes is >= 20 minutes.
+   - Layered on top (from the brief, not in his file): stationary
+     detection — fixes staying within a 25 m drift radius for
+     > 5 minutes also end the trip; the stationary period / fix
+     gap becomes a stop. Stops >= 10 minutes are dwell spots,
+     clustered across days and numbered.
+   - Distance: haversine over the trip's fixes.
+   - IRS rate (his irsRateFor(), IRS-verified): by trip start —
+       2027 and later $0.765/mi; 2026 from Jul 1 $0.76, before
+       $0.725; 2025 $0.70; before 2025 $0.67 fallback.
+     (His file compares 2026 against Jul 1 00:00 UTC; kept as-is.)
+   - Deduction per trip = miles x rate for its start.
+   - Businesses (his DEFAULT_BIZ + matchBusiness()): first
+     business whose radius (default 0.12 mi) contains the point. */
+(function (global) {
+  "use strict";
+
+  var EARTH_R_MI = 3958.7613;
+  var DRIFT_M = 25;          // stationary radius, metres
+  var STILL_MS = 5 * 60e3;   // stationary longer than this ends a trip
+  var GAP_MS = 20 * 60e3;    // fix gap >= this ends a trip (his rule)
+  var DWELL_MS = 10 * 60e3;  // stop at least this long = dwell spot
+
+  function haversineMi(lat1, lon1, lat2, lon2) {
+    var p = Math.PI / 180;
+    var a = Math.sin((lat2 - lat1) * p / 2) * Math.sin((lat2 - lat1) * p / 2) +
+      Math.cos(lat1 * p) * Math.cos(lat2 * p) *
+      Math.sin((lon2 - lon1) * p / 2) * Math.sin((lon2 - lon1) * p / 2);
+    return 2 * EARTH_R_MI * Math.asin(Math.min(1, Math.sqrt(a)));
+  }
+  function distM(a, b) { return haversineMi(a.lat, a.lon, b.lat, b.lon) * 1609.344; }
+
+  /* His irsRateFor(), verbatim semantics: the 2026 split compares
+     against Jul 1 2026 00:00 UTC, exactly as in his file. */
+  function rateForTs(ts) {
+    var y = new Date(ts).getFullYear();
+    if (y >= 2027) return 0.765;
+    if (y === 2026) return ts >= Date.UTC(2026, 6, 1) ? 0.76 : 0.725;
+    if (y === 2025) return 0.70;
+    return 0.67;
+  }
+  function rateForDate(y, m) { return rateForTs(new Date(y, m - 1, 15, 12).getTime()); }
+
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function dateKey(ts) { var d = new Date(ts); return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
+
+  /* His dedup(), verbatim rule: drop a fix only when it is < 5 s
+     after AND < 0.01 mi from the previous KEPT fix.
+     points: [{lat, lon, t}] (t = ms epoch), sorted by t. */
+  function dedup(points) {
+    var out = [];
+    for (var i = 0; i < points.length; i++) {
+      var p = points[i];
+      var prev = out[out.length - 1];
+      if (!prev) { out.push(p); continue; }
+      var dt = (p.t - prev.t) / 1000;
+      var dist = haversineMi(prev.lat, prev.lon, p.lat, p.lon);
+      if (dt < 5 && dist < 0.01) continue;
+      out.push(p);
+    }
+    return out;
+  }
+
+  /* Stationary-run compression (the layered dwell detection):
+     collapse kept fixes that stay within DRIFT_M of the running
+     anchor. Each stay: {lat, lon, tFirst, tLast, fixes} — a stay
+     longer than STILL_MS is a stop. */
+  function staysOf(points) {
+    var out = [];
+    for (var i = 0; i < points.length; i++) {
+      var p = points[i];
+      var cur = out[out.length - 1];
+      if (cur && distM(cur, p) <= DRIFT_M) {
+        cur.tLast = p.t;
+        cur.fixes++;
+      } else {
+        out.push({ lat: p.lat, lon: p.lon, tFirst: p.t, tLast: p.t, fixes: 1 });
+      }
+    }
+    return out;
+  }
+
+  /* Segment one day's fixes into trips + stops.
+     points: [{lat, lon, t}] sorted by t, all on the same local day.
+     Returns {date, trips:[...], stops:[...]}. */
+  function processDay(dateStr, points) {
+    var pts = dedup(points.slice().sort(function (a, b) { return a.t - b.t; }));
+    var stays = staysOf(pts);
+    var trips = [], stops = [];
+    var leg = null; // open trip: {startTs, lastTs, miles, fromLat, fromLon}
+    var lastStop = null; // most recent stop stay (dwell or gap end place)
+
+    function closeLeg(endTs) {
+      if (leg && leg.miles > 0) {
+        var rate = rateForTs(leg.startTs);
+        trips.push({
+          date: dateStr,
+          startTs: leg.startTs, endTs: endTs,
+          miles: Math.round(leg.miles * 100) / 100,
+          durationMin: Math.round((endTs - leg.startTs) / 60e3),
+          rate: rate,
+          deduction: Math.round(leg.miles * rate * 100) / 100,
+          startLat: leg.fromLat, startLon: leg.fromLon,
+          endLat: leg.toLat, endLon: leg.toLon
+        });
+      }
+      leg = null;
+    }
+    function addStop(lat, lon, startTs, endTs) {
+      var dur = endTs - startTs;
+      if (dur <= 0) return;
+      stops.push({
+        date: dateStr, lat: lat, lon: lon,
+        startTs: startTs, endTs: endTs,
+        durationMin: Math.round(dur / 60e3),
+        dwell: dur >= DWELL_MS
+      });
+    }
+
+    for (var i = 0; i < stays.length; i++) {
+      var s = stays[i];
+      var prev = stays[i - 1];
+      if (prev) {
+        var gap = s.tFirst - prev.tLast;
+        if (gap >= GAP_MS) {
+          // Fix gap: trip (if any) ended at the last fix before the
+          // gap; the gap itself is a stop at that place. The next
+          // trip starts fresh at the first fix after the gap (the
+          // path in between is unknown, so no distance is claimed).
+          closeLeg(prev.tLast);
+          addStop(prev.lat, prev.lon, prev.tLast, s.tFirst);
+          lastStop = null;
+        } else if (leg) {
+          leg.miles += haversineMi(prev.lat, prev.lon, s.lat, s.lon);
+          leg.toLat = s.lat; leg.toLon = s.lon; leg.lastTs = s.tLast;
+        }
+      }
+      var stillFor = s.tLast - s.tFirst;
+      if (stillFor > STILL_MS) {
+        // Stationary stay: any open trip ended when we arrived here.
+        closeLeg(s.tFirst);
+        addStop(s.lat, s.lon, s.tFirst, s.tLast);
+        lastStop = s;
+      } else if (!leg) {
+        leg = { startTs: s.tFirst, lastTs: s.tLast, miles: 0, fromLat: s.lat, fromLon: s.lon, toLat: s.lat, toLon: s.lon };
+        if (lastStop) {
+          // Departing a stop we were tracking: the trip starts at
+          // the stop, and the hop to this first moving fix counts.
+          leg.fromLat = lastStop.lat; leg.fromLon = lastStop.lon;
+          leg.miles = haversineMi(lastStop.lat, lastStop.lon, s.lat, s.lon);
+          lastStop = null;
+        }
+      } else {
+        leg.lastTs = s.tLast;
+      }
+    }
+    if (stays.length) closeLeg(stays[stays.length - 1].tLast);
+    return { date: dateStr, trips: trips, stops: stops };
+  }
+
+  /* Process a flat point list, grouping by local calendar day.
+     Returns {days: {"YYYY-MM-DD": {date, trips, stops}}}. */
+  function processPoints(points) {
+    var byDay = {};
+    points.forEach(function (p) {
+      var k = dateKey(p.t);
+      (byDay[k] = byDay[k] || []).push(p);
+    });
+    var days = {};
+    Object.keys(byDay).sort().forEach(function (k) { days[k] = processDay(k, byDay[k]); });
+    return { days: days };
+  }
+
+  /* His DEFAULT_BIZ, verbatim (Springfield stops). */
+  var DEFAULT_BIZ = [
+    { name: "Sam's Club Lindbergh", lat: 39.7618, lon: -89.7126, radiusMi: 0.12 },
+    { name: "Target Freedom Dr", lat: 39.7533, lon: -89.7032, radiusMi: 0.12 },
+    { name: "CVS South 6th St", lat: 39.7745, lon: -89.6455, radiusMi: 0.10 },
+    { name: "Dollar Tree MacArthur Blvd", lat: 39.7645, lon: -89.6648, radiusMi: 0.10 }
+  ];
+
+  /* His matchBusiness(): name of the first business whose radius
+     (default 0.12 mi) contains the point, else "". */
+  function matchBusiness(lat, lon, businesses) {
+    var list = businesses || DEFAULT_BIZ;
+    for (var i = 0; i < list.length; i++) {
+      var b = list[i];
+      if (haversineMi(lat, lon, b.lat, b.lon) <= (b.radiusMi || 0.12)) return b.name;
+    }
+    return "";
+  }
+
+  /* Import format from the Termux seed script (timeline_seed.json):
+     {"YYYY-MM-DD": [[lat, lon, "HH:MM"], ...], ...}
+     Times are local wall-clock on that date. seedToPoints flattens
+     it to engine points [{lat, lon, t}]; parseSeed processes them. */
+  function seedToPoints(seed) {
+    var all = [];
+    Object.keys(seed || {}).forEach(function (dateStr) {
+      var arr = seed[dateStr] || [];
+      var parts = dateStr.split("-");
+      var y = +parts[0], mo = +parts[1], d = +parts[2];
+      arr.forEach(function (row) {
+        if (!row || row.length < 3) return;
+        var hms = String(row[2]).split(":");
+        var t = new Date(y, mo - 1, d, +hms[0] || 0, +hms[1] || 0, +hms[2] || 0).getTime();
+        if (isFinite(t)) all.push({ lat: +row[0], lon: +row[1], t: t });
+      });
+    });
+    return all;
+  }
+  function parseSeed(seed) { return processPoints(seedToPoints(seed)); }
+
+  /* Cluster dwell stops across days: greedy, a stop joins the first
+     cluster whose centroid is within radiusM (default 100 m).
+     Returns [{id, lat, lon, visits, totalMin, firstDate, lastDate}]
+     in first-seen order; ids are "Dwell Spot #N" numbering. */
+  function clusterDwells(days, radiusM) {
+    radiusM = radiusM || 100;
+    var clusters = [];
+    Object.keys(days).sort().forEach(function (k) {
+      (days[k].stops || []).forEach(function (s) {
+        if (!s.dwell) return;
+        var hit = null;
+        for (var i = 0; i < clusters.length; i++) {
+          if (distM(clusters[i], s) <= radiusM) { hit = clusters[i]; break; }
+        }
+        if (!hit) {
+          hit = { id: clusters.length + 1, lat: s.lat, lon: s.lon, visits: 0, totalMin: 0, firstDate: s.date, lastDate: s.date };
+          clusters.push(hit);
+        }
+        // running centroid
+        hit.lat = (hit.lat * hit.visits + s.lat) / (hit.visits + 1);
+        hit.lon = (hit.lon * hit.visits + s.lon) / (hit.visits + 1);
+        hit.visits++;
+        hit.totalMin += s.durationMin;
+        if (s.date < hit.firstDate) hit.firstDate = s.date;
+        if (s.date > hit.lastDate) hit.lastDate = s.date;
+      });
+    });
+    return clusters;
+  }
+
+  var api = {
+    haversineMi: haversineMi, distM: distM,
+    rateForDate: rateForDate, rateForTs: rateForTs, dateKey: dateKey,
+    dedup: dedup, processDay: processDay, processPoints: processPoints,
+    parseSeed: parseSeed, seedToPoints: seedToPoints, clusterDwells: clusterDwells,
+    DEFAULT_BIZ: DEFAULT_BIZ, matchBusiness: matchBusiness,
+    DRIFT_M: DRIFT_M, STILL_MS: STILL_MS, GAP_MS: GAP_MS, DWELL_MS: DWELL_MS
+  };
+  global.TripEngine = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+})(typeof window !== "undefined" ? window : globalThis);
