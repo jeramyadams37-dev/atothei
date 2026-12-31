@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RoadHouse — Trips preview</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <style>
   /* RoadHouse light theme tokens — the Trips panel (trips.js) reads
      these variables; fallbacks inside trips.js are the dark scheme. */
@@ -53,7 +54,9 @@
          <em>Import history (timeline_seed.json)</em> under
          “History &amp; Reports” to load trip history, then flip between
          Day / Month / Year to see rollups, trips, dwell spots and
-         business highlights.</p>
+         business highlights. Use the <strong>☰ List / 🗺 Map</strong>
+         toggle at the top of the panel to see the same period drawn
+         on a map — trip routes, dwell spots and business stops.</p>
       <p class="dim">Everything runs on this device — trip data is stored
          locally in your browser and never uploaded.</p>
     </div>
@@ -61,6 +64,9 @@
 
   <script src="trip-engine.js"></script>
   <script src="trips.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="trips-map.js"></script>
+  <script src="trips-map-leaflet.js"></script>
   <script>
     // Open straight into the Trips experience.
     document.addEventListener("DOMContentLoaded", function () {
