@@ -8,7 +8,9 @@
    Dwell spots are NOT derived from stops: they are his
    clusterDwellBusinesses() over ALL points (greedy centroid
    clustering), merged into the businesses list by the caller —
-   a dwell spot IS a business, matched like any other.
+   a dwell spot IS a business, matched like any other. At
+   full-history scale the caller switches to
+   clusterStoreCandidates() (merge + store-grade bar, below).
    Imports (convertImport) sniff Google Maps Timeline exports,
    Takeout Location History / timelineObjects, his seed object
    and raw point arrays, and convert them all to engine points.
@@ -287,6 +289,169 @@
       });
   }
 
+  /* ---------- Store-grade clustering (history scale) ----------
+     His greedy parameters were designed for a live session's
+     hundreds of points. A full-history import (155k+ points)
+     breaks them twice: the O(points x clusters) scan takes
+     tens of seconds, and every doorstep, driveway and
+     traffic-light pause with >= 8 fixes becomes a "store"
+     (Jeramy's real import produced 1,300+ dwell businesses).
+     clusterStoreCandidates() is the history path:
+       1. his greedy pass (0.06 mi, >= 8) — but tracking each
+          cluster's distinct calendar days, and, above
+          BUCKET_ABOVE points, first collapsing points into
+          ~0.03 mi grid buckets (weighted centroids) so the
+          greedy pass runs on buckets, not raw points; a
+          spatial hash keeps cluster lookup O(1)-ish while
+          preserving his first-hit order exactly.
+       2. MERGE: any two surviving clusters whose centroids
+          are within 0.10 mi combine (weighted centroid,
+          counts and day-sets combined) — one store whose
+          fixes scatter across a parking lot is one store.
+       3. KEEP only store-grade candidates: >= 25 points AND
+          >= 3 distinct days. A real store repeats across
+          days; a one-off doorstep pile does not. Sub-threshold
+          clusters are dropped entirely.
+     Kept candidates carry {pts, days} for display. The live
+     path (small point sets, no import) keeps using his
+     clusterDwellBusinesses() untouched. */
+  var STORE_MIN_POINTS = 25, STORE_MIN_DAYS = 3, STORE_MERGE_MI = 0.10;
+  var BUCKET_ABOVE = 5000, BUCKET_MI = 0.03, MI_PER_DEG = 69.0;
+
+  function clusterStoreCandidates(points, opts) {
+    opts = opts || {};
+    var radiusMi = opts.radiusMi == null ? 0.06 : opts.radiusMi;
+    var minSamples = opts.minSamples == null ? 8 : opts.minSamples;
+    var mergeMi = opts.mergeMi == null ? STORE_MERGE_MI : opts.mergeMi;
+    var minPoints = opts.minPoints == null ? STORE_MIN_POINTS : opts.minPoints;
+    var minDays = opts.minDays == null ? STORE_MIN_DAYS : opts.minDays;
+    var src = (points || []).filter(function (p) {
+      return p && isFinite(p.lat) && isFinite(p.lon);
+    });
+    if (!src.length) return [];
+    var prebucket = opts.prebucket == null ? src.length > BUCKET_ABOVE : !!opts.prebucket;
+
+    /* Working items: {lat, lon, w, days{key:true}, t} in time
+       order. Raw mode: one item per point. Bucketed mode: one
+       item per ~BUCKET_MI grid cell, weighted by its points,
+       positioned at their mean — a stationary pile of 5,000
+       fixes becomes a handful of items. */
+    var lat0 = src[0].lat, lon0 = src[0].lon;
+    var cos0 = Math.cos(lat0 * Math.PI / 180) || 1;
+    function projX(lon) { return (lon - lon0) * MI_PER_DEG * cos0; }
+    function projY(lat) { return (lat - lat0) * MI_PER_DEG; }
+    var items = [];
+    if (prebucket) {
+      var cells = {}, order = [];
+      src.forEach(function (p) {
+        var key = Math.floor(projX(p.lon) / BUCKET_MI) + ":" + Math.floor(projY(p.lat) / BUCKET_MI);
+        var c = cells[key];
+        if (!c) { c = cells[key] = { sLat: 0, sLon: 0, w: 0, days: {}, t: p.t }; order.push(c); }
+        c.sLat += p.lat; c.sLon += p.lon; c.w++;
+        if (isFinite(p.t)) c.days[dateKey(p.t)] = true;
+        if (isFinite(p.t) && (!isFinite(c.t) || p.t < c.t)) c.t = p.t;
+      });
+      items = order.map(function (c) {
+        return { lat: c.sLat / c.w, lon: c.sLon / c.w, w: c.w, days: c.days, t: c.t };
+      }).sort(function (a, b) { return (a.t || 0) - (b.t || 0); });
+    } else {
+      items = src.map(function (p) {
+        var d = {};
+        if (isFinite(p.t)) d[dateKey(p.t)] = true;
+        return { lat: p.lat, lon: p.lon, w: 1, days: d, t: p.t };
+      });
+    }
+
+    /* His greedy pass, weighted, with a spatial hash over
+       cluster centroids (cell = radiusMi). Candidates come
+       from the 3x3 neighboring cells; among centroids within
+       radiusMi the SMALLEST creation index wins — exactly
+       his first-hit order — and the absorb test itself is
+       haversine, as in his code. Centroids move as they
+       absorb, so a moved cluster is re-hashed. */
+    var clusters = [];
+    var grid = {};
+    function cellKey(lat, lon) {
+      return Math.floor(projX(lon) / radiusMi) + ":" + Math.floor(projY(lat) / radiusMi);
+    }
+    function gridAdd(c) {
+      c.cell = cellKey(c.lat, c.lon);
+      (grid[c.cell] = grid[c.cell] || []).push(c);
+    }
+    function gridMove(c) {
+      var nk = cellKey(c.lat, c.lon);
+      if (nk === c.cell) return;
+      var arr = grid[c.cell] || [];
+      var i = arr.indexOf(c);
+      if (i >= 0) arr.splice(i, 1);
+      c.cell = nk;
+      (grid[nk] = grid[nk] || []).push(c);
+    }
+    items.forEach(function (it) {
+      var cx = Math.floor(projX(it.lon) / radiusMi), cy = Math.floor(projY(it.lat) / radiusMi);
+      var hit = null;
+      for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) {
+        var arr = grid[(cx + dx) + ":" + (cy + dy)] || [];
+        for (var i = 0; i < arr.length; i++) {
+          var c = arr[i];
+          if (hit && c.idx >= hit.idx) continue;
+          if (haversineMi(it.lat, it.lon, c.lat, c.lon) <= radiusMi) hit = c;
+        }
+      }
+      if (hit) {
+        hit.count += it.w;
+        hit.lat = (hit.lat * (hit.count - it.w) + it.lat * it.w) / hit.count;
+        hit.lon = (hit.lon * (hit.count - it.w) + it.lon * it.w) / hit.count;
+        for (var dk in it.days) hit.days[dk] = true;
+        gridMove(hit);
+      } else {
+        var nc = { lat: it.lat, lon: it.lon, count: it.w, days: {}, idx: clusters.length, cell: "" };
+        for (var dk2 in it.days) nc.days[dk2] = true;
+        clusters.push(nc);
+        gridAdd(nc);
+      }
+    });
+
+    /* Merge pass: combine clusters within mergeMi until no
+       pair qualifies (merging can pull a third cluster in). */
+    var pool = clusters.filter(function (c) { return c.count >= minSamples; });
+    var again = true;
+    while (again) {
+      again = false;
+      outer:
+      for (var i = 0; i < pool.length; i++) {
+        for (var j = i + 1; j < pool.length; j++) {
+          if (haversineMi(pool[i].lat, pool[i].lon, pool[j].lat, pool[j].lon) <= mergeMi) {
+            var a = pool[i], b = pool[j], w = a.count + b.count;
+            a.lat = (a.lat * a.count + b.lat * b.count) / w;
+            a.lon = (a.lon * a.count + b.lon * b.count) / w;
+            a.count = w;
+            for (var mk in b.days) a.days[mk] = true;
+            pool.splice(j, 1);
+            again = true;
+            break outer;
+          }
+        }
+      }
+    }
+
+    /* Store-grade filter + his business shape, numbered in
+       first-seen order among the survivors. */
+    return pool.filter(function (c) {
+      return c.count >= minPoints && Object.keys(c.days).length >= minDays;
+    }).map(function (c, idx) {
+      return {
+        name: "Dwell Spot #" + (idx + 1) + " (" + c.count + " pts)",
+        lat: Number(c.lat.toFixed(6)),
+        lon: Number(c.lon.toFixed(6)),
+        radiusMi: 0.08,
+        autoCluster: true,
+        pts: c.count,
+        days: Object.keys(c.days).length
+      };
+    });
+  }
+
   /* ---------- Google Timeline / Takeout import ----------
      Everything a driver can export lands in ONE internal
      shape — engine points [{lat, lon, t}] — via convertImport.
@@ -449,6 +614,7 @@
     dedup: dedup, processDay: processDay, processPoints: processPoints,
     parseSeed: parseSeed, seedToPoints: seedToPoints,
     clusterDwellBusinesses: clusterDwellBusinesses,
+    clusterStoreCandidates: clusterStoreCandidates,
     convertImport: convertImport, parseLatLngStr: parseLatLngStr,
     DEFAULT_BIZ: DEFAULT_BIZ, matchBusiness: matchBusiness,
     DRIFT_M: DRIFT_M, STILL_MS: STILL_MS, GAP_MS: GAP_MS, DWELL_MS: DWELL_MS

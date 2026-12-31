@@ -8,7 +8,10 @@
    localStorage "trip_toggle_points_v1" as {time ISO, lat, lon};
    businesses in "trip_toggle_biz_v1" (defaults: his 4 Springfield
    stops). Dwell spots ARE businesses: his
-   clusterDwellBusinesses() runs over all points and the results
+   clusterDwellBusinesses() runs over all points — or, at
+   full-history scale / after an import, the engine's
+   store-grade clusterStoreCandidates() (merge + repeat-place
+   bar) — and the results
    (autoCluster: true) are merged into the same businesses list,
    replacing prior auto entries and keeping manual ones. The
    "Your stores" review lets the driver Rename / Keep a found
@@ -51,6 +54,7 @@
   var meta = lsJson(META_KEY, { tracking: false, autoSig: "" });
   if (!meta || typeof meta !== "object") meta = { tracking: false, autoSig: "" };
   if (!Array.isArray(meta.removedSpots)) meta.removedSpots = [];
+  if (typeof meta.grade !== "boolean") meta.grade = false;
   function savePoints() { lsSet(POINTS_KEY, points); }
   function saveBiz() { lsSet(BIZ_KEY, businesses); }
   function saveMeta() { lsSet(META_KEY, meta); }
@@ -58,17 +62,32 @@
   /* His dwell model: cluster ALL points into auto businesses
      and merge — prior autoCluster entries are replaced, manual
      businesses (defaults + pins + renames) are kept. Recomputed
-     when the points signature changes (boot, seed load, import),
-     mirroring his seed-time clustering + persistence. */
+     ONLY when the points signature changes (boot, seed load,
+     import) — plain renders and period changes never
+     re-cluster; the signature below also carries the grading
+     mode so a mode switch recomputes exactly once.
+     Two grades of clustering (engine): the LIVE grade is his
+     clusterDwellBusinesses() verbatim (0.06 mi, >= 8 pts),
+     right for a live session's small point set. The
+     STORE grade (engine clusterStoreCandidates) takes over
+     once the point set is a real history — more than 5,000
+     points, or any file import / seed load: clusters merge
+     within 0.10 mi and only repeat places survive (>= 25
+     points across >= 3 distinct days). Without it a
+     155k-point import minted 1,300+ "stores" out of doorsteps
+     and traffic-light pauses. Once graded, a store stays
+     graded (history only grows). */
   function pointsSig() { return points.length + "|" + (points.length ? points[points.length - 1].time : ""); }
-  function refreshAutoBiz(force) {
-    var sig = pointsSig();
-    if (!force && meta.autoSig === sig) return;
+  function refreshAutoBiz(force, gradeWanted) {
+    if (gradeWanted || points.length > 5000) meta.grade = true;
+    var sig = pointsSig() + (meta.grade ? "|sg" : "|lv");
+    if (!force && meta.autoSig === sig) { saveMeta(); return; }
     meta.autoSig = sig;
     var eng = points.map(function (p) { return { lat: p.lat, lon: p.lon, t: Date.parse(p.time) }; })
       .filter(function (p) { return isFinite(p.t); })
       .sort(function (a, b) { return a.t - b.t; });
-    var auto = E.clusterDwellBusinesses(eng).filter(function (b) {
+    var found = meta.grade ? E.clusterStoreCandidates(eng) : E.clusterDwellBusinesses(eng);
+    var auto = found.filter(function (b) {
       // A store the driver removed stays removed: fresh clusters
       // landing on a remembered spot (rounded coords, tolerant
       // of centroid drift) are dropped...
@@ -208,16 +227,52 @@
     t.deduction = Math.round(t.deduction * 100) / 100;
     return t;
   }
-  function bizHitsForPeriod(period, mode) {
-    var hits = {};
-    points.forEach(function (p) {
-      var t = Date.parse(p.time);
-      if (!isFinite(t)) return;
-      if (periodOf(E.dateKey(t), mode) !== period) return;
-      var b = E.matchBusiness(p.lat, p.lon, businesses);
-      if (b) hits[b] = true;
+  /* Per-point business index, cached on a points+businesses
+     signature: for every stored point, the business it falls
+     in (if any), its local day, and which of that day's trips
+     contains it. Built once per signature change — renders
+     and period flips consume the cache instead of rescanning
+     points x businesses (at 155k points against 1,300+
+     businesses that rescan was the panel freeze). */
+  var bizIdxCache = null, bizIdxSig = "";
+  function getBizIndex() {
+    var sig = pointsSig() + "#" + businesses.map(function (b) {
+      return b.name + "@" + b.lat + "," + b.lon + "/" + (b.radiusMi || 0.12);
+    }).join("|");
+    if (bizIdxCache && sig === bizIdxSig) return bizIdxCache;
+    var days = getDays(), win = {};
+    Object.keys(days).forEach(function (k) {
+      win[k] = days[k].trips.map(function (tr) { return [tr.startTs, tr.endTs]; });
     });
-    return Object.keys(hits);
+    bizIdxCache = points.map(function (p) {
+      var t = Date.parse(p.time);
+      if (!isFinite(t)) return null;
+      var name = E.matchBusiness(p.lat, p.lon, businesses);
+      if (!name) return null;
+      var k = E.dateKey(t), trip = -1, ws = win[k] || [];
+      for (var i = 0; i < ws.length; i++) if (t >= ws[i][0] && t <= ws[i][1]) { trip = i; break; }
+      return { day: k, name: name, trip: trip };
+    });
+    bizIdxSig = sig;
+    return bizIdxCache;
+  }
+  /* Businesses hit in a period, ranked: most trips touched
+     first, then most points, then name. The Highlights card
+     shows only the top of this list (see render). */
+  function bizHitsForPeriod(period, mode) {
+    var tally = {};
+    getBizIndex().forEach(function (e) {
+      if (!e || periodOf(e.day, mode) !== period) return;
+      var h = tally[e.name] || (tally[e.name] = { name: e.name, pts: 0, trips: {} });
+      h.pts++;
+      if (e.trip >= 0) h.trips[e.day + "#" + e.trip] = true;
+    });
+    return Object.keys(tally).map(function (k) {
+      var h = tally[k];
+      return { name: h.name, pts: h.pts, trips: Object.keys(h.trips).length };
+    }).sort(function (a, b) {
+      return b.trips - a.trips || b.pts - a.pts || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    });
   }
   /* In his model a spot is labelled by the business that
      contains it — dwell spots included, since they ARE
@@ -278,11 +333,13 @@
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 400);
   }
   /* His export, verbatim format: every stored point with the
-     business it falls in ("" when none). */
+     business it falls in ("" when none) — matched through the
+     cached per-point index, same first-match rule. */
   function exportPointsCsv() {
+    var idx = getBizIndex();
     var rows = ["time,lat,lon,business"];
-    points.forEach(function (p) {
-      rows.push(p.time + "," + p.lat + "," + p.lon + ",\"" + E.matchBusiness(p.lat, p.lon, businesses) + "\"");
+    points.forEach(function (p, i) {
+      rows.push(p.time + "," + p.lat + "," + p.lon + ",\"" + (idx[i] ? idx[i].name : "") + "\"");
     });
     download("trip_toggle_export.csv", rows.join("\n"));
   }
@@ -316,6 +373,7 @@
      file that matches nothing changes nothing. */
   var importMsg = "";
   var storesMsg = "";
+  var storesExpanded = false;
   function appendPoints(incoming) {
     var seen = {};
     points.forEach(function (p) { seen[p.time + "|" + p.lat + "|" + p.lon] = true; });
@@ -352,7 +410,8 @@
         return { time: new Date(p.t).toISOString(), lat: p.lat, lon: p.lon };
       });
       var res = appendPoints(incoming);
-      refreshAutoBiz(true);
+      storesExpanded = false;
+      refreshAutoBiz(true, true); // a file import is a history: store-grade clustering
       importMsg = "Imported " + conv.label + ": " + res.added.toLocaleString() +
         " points · " + res.days + " day" + (res.days === 1 ? "" : "s") +
         " — your stores are listed below.";
@@ -379,7 +438,7 @@
       if (!seeded.length) return;
       points = seeded.map(function (p) { return { time: new Date(p.t).toISOString(), lat: p.lat, lon: p.lon }; });
       savePoints();
-      refreshAutoBiz(true);
+      refreshAutoBiz(true, true); // a seed load is a history too: store-grade
       if (panelOpen) render();
     }).catch(function () {});
   }
@@ -460,10 +519,16 @@
     });
     rc.appendChild(stats);
 
-    /* Business highlights for the period (his card) */
+    /* Business highlights for the period (his card) — top 8
+       by trips touched, never the whole set as one text blob:
+       a full-history month can touch dozens of stores. */
     var bc = card("Business Highlights");
     var hits = bizHitsForPeriod(period, mode);
-    bc.appendChild(el("div", "rht-line", hits.length ? hits.join(" • ") : "No business stops in selected period."));
+    var htxt = hits.length
+      ? hits.slice(0, 8).map(function (h) { return h.name; }).join(" • ")
+      : "No business stops in selected period.";
+    if (hits.length > 8) htxt += " …and " + (hits.length - 8) + " more stops";
+    bc.appendChild(el("div", "rht-line", htxt));
 
     if (mode === "day") {
       var d = days[cursor];
@@ -517,12 +582,18 @@
       var sc = card("Your stores");
       sc.id = "rht-stores";
       sc.appendChild(el("div", "rht-note", "Found in your trip history — name them so your trips tag themselves."));
-      autos.forEach(function (b) {
+      /* Pending candidates only (kept stores graduate out of
+         the autoCluster set), biggest first, first screen
+         capped at 25 rows — a full history can hold more
+         candidates than anyone should scroll past at once. */
+      var shownAutos = storesExpanded ? autos : autos.slice(0, 25);
+      shownAutos.forEach(function (b) {
         var row = el("div", "rht-row");
         row.appendChild(el("div", "rht-row-main", "📍 " + b.name));
         row.appendChild(el("div", "rht-row-sub",
-          (b.pts ? b.pts.toLocaleString() + " points here · " : "") +
-          b.lat.toFixed(4) + ", " + b.lon.toFixed(4)));
+          (b.pts ? b.pts.toLocaleString() + " points here" : "Dwell spot") +
+          (b.days ? " · " + b.days + " day" + (b.days === 1 ? "" : "s") : "") +
+          " · " + b.lat.toFixed(4) + ", " + b.lon.toFixed(4)));
         var acts = el("div", "rht-actions");
         var rb = el("button", "rht-mini", "Rename");
         rb.onclick = function () { keepBiz(b, true); };
@@ -534,6 +605,11 @@
         row.appendChild(acts);
         sc.appendChild(row);
       });
+      if (!storesExpanded && autos.length > 25) {
+        var showAll = el("button", "rht-btn ghost", "Show all " + autos.length + " stores");
+        showAll.onclick = function () { storesExpanded = true; render(); };
+        sc.appendChild(showAll);
+      }
     }
 
     /* Businesses (his list + pin) */
@@ -555,7 +631,7 @@
     bz.appendChild(pin);
     var find = el("button", "rht-btn ghost", "Find stores in my history");
     find.onclick = function () {
-      refreshAutoBiz(true);
+      refreshAutoBiz(true, true); // explicit full-history scan: store-grade
       storesMsg = businesses.some(function (b) { return b.autoCluster; })
         ? "" : "No new stores found — places you stop at often will show up here.";
       render();
