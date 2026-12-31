@@ -213,14 +213,96 @@
   ];
 
   /* His matchBusiness(): name of the first business whose radius
-     (default 0.12 mi) contains the point, else "". */
+     (default 0.12 mi) contains the point, else "". A business
+     may carry extraPoints — additional {lat, lon, radiusMi?}
+     match spots (added when two same-name clusters merge into
+     one business, so both places keep tagging trips). */
   function matchBusiness(lat, lon, businesses) {
     var list = businesses || DEFAULT_BIZ;
     for (var i = 0; i < list.length; i++) {
       var b = list[i];
       if (haversineMi(lat, lon, b.lat, b.lon) <= (b.radiusMi || 0.12)) return b.name;
+      var ex = b.extraPoints;
+      if (ex) for (var j = 0; j < ex.length; j++) {
+        if (haversineMi(lat, lon, ex[j].lat, ex[j].lon) <= (ex[j].radiusMi || b.radiusMi || 0.12)) return b.name;
+      }
     }
     return "";
+  }
+
+  /* Graduate an auto cluster to a named store (the naming
+     pass): the cluster takes the name and loses autoCluster,
+     so re-clustering never overwrites it. If an already
+     graduated business with the SAME name sits within 0.25 mi
+     (the same real-world place, clustered twice), the cluster
+     merges into it instead: its centroid becomes an extraPoint
+     on the survivor (both places keep matching), counts add,
+     and the cluster leaves the list. Returns {merged, into}. */
+  function graduateNamedStore(businesses, biz, name) {
+    var target = null;
+    for (var i = 0; i < businesses.length; i++) {
+      var b = businesses[i];
+      if (b === biz || b.autoCluster) continue;
+      if (String(b.name).toLowerCase() !== String(name).toLowerCase()) continue;
+      if (haversineMi(biz.lat, biz.lon, b.lat, b.lon) <= 0.25) { target = b; break; }
+    }
+    if (target) {
+      target.extraPoints = target.extraPoints || [];
+      target.extraPoints.push({ lat: biz.lat, lon: biz.lon, radiusMi: biz.radiusMi || 0.08 });
+      if (biz.pts) target.pts = (target.pts || 0) + biz.pts;
+      if (biz.days) target.days = Math.max(target.days || 0, biz.days);
+      var idx = businesses.indexOf(biz);
+      if (idx >= 0) businesses.splice(idx, 1);
+      return { merged: true, into: target };
+    }
+    biz.name = name;
+    delete biz.autoCluster;
+    return { merged: false, into: biz };
+  }
+
+  /* Per-business point stats over the stored history: how
+     many points fall inside each business (centroid or any
+     extraPoint) and how many of those are overnight
+     (22:00-05:00 local). A cheap degree-box pre-check keeps
+     the haversine count down at history scale. */
+  function businessPointStats(points, businesses) {
+    return (businesses || []).map(function (b) {
+      var spots = [{ lat: b.lat, lon: b.lon, radiusMi: b.radiusMi || 0.12 }];
+      if (b.extraPoints) b.extraPoints.forEach(function (x) {
+        spots.push({ lat: x.lat, lon: x.lon, radiusMi: x.radiusMi || b.radiusMi || 0.12 });
+      });
+      var count = 0, overnight = 0;
+      (points || []).forEach(function (p) {
+        for (var i = 0; i < spots.length; i++) {
+          var s = spots[i];
+          if (Math.abs(p.lat - s.lat) > s.radiusMi / 68.0 + 0.001) continue;
+          if (Math.abs(p.lon - s.lon) > s.radiusMi / 50.0 + 0.001) continue;
+          if (haversineMi(p.lat, p.lon, s.lat, s.lon) <= s.radiusMi) {
+            count++;
+            var h = new Date(p.t).getHours();
+            if (h >= 22 || h < 5) overnight++;
+            break;
+          }
+        }
+      });
+      return { count: count, overnight: overnight };
+    });
+  }
+
+  /* The Home suggestion: among the pending auto clusters, the
+     one with the most points whose points are majority
+     overnight is probably the driver's house. Suggestion
+     only — the caller never applies it unasked. Returns the
+     business object, or null when no cluster qualifies. */
+  function homeCandidate(points, businesses) {
+    var stats = businessPointStats(points, businesses);
+    var best = null, bestCount = 0;
+    (businesses || []).forEach(function (b, i) {
+      if (!b.autoCluster) return;
+      var s = stats[i];
+      if (s.count > bestCount && s.overnight * 2 > s.count) { best = b; bestCount = s.count; }
+    });
+    return best;
   }
 
   /* Import format from the Termux seed script (timeline_seed.json):
@@ -615,6 +697,9 @@
     parseSeed: parseSeed, seedToPoints: seedToPoints,
     clusterDwellBusinesses: clusterDwellBusinesses,
     clusterStoreCandidates: clusterStoreCandidates,
+    graduateNamedStore: graduateNamedStore,
+    businessPointStats: businessPointStats,
+    homeCandidate: homeCandidate,
     convertImport: convertImport, parseLatLngStr: parseLatLngStr,
     DEFAULT_BIZ: DEFAULT_BIZ, matchBusiness: matchBusiness,
     DRIFT_M: DRIFT_M, STILL_MS: STILL_MS, GAP_MS: GAP_MS, DWELL_MS: DWELL_MS

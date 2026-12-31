@@ -179,8 +179,23 @@
       });
     });
 
+    /* Circles are drawn only for the majors: Home is not a
+       store, and pending auto clusters below the top 30 by
+       points are the long tail — they live in the panel's
+       review list, not on the map. Labels and hit-matching
+       above still use the full list. */
+    var autos = st.businesses.filter(function (b) { return b.autoCluster; })
+      .slice().sort(function (a, b) { return (b.pts || 0) - (a.pts || 0); });
+    var topKeys = {};
+    autos.slice(0, 30).forEach(function (b) { topKeys[b.name + "@" + b.lat + "," + b.lon] = true; });
+    var drawBusinesses = st.businesses.filter(function (b) {
+      if (b.home) return false;
+      return !b.autoCluster || topKeys[b.name + "@" + b.lat + "," + b.lon];
+    });
+
     return {
       tracks: tracks, pts: pts, businesses: st.businesses, active: active,
+      drawBusinesses: drawBusinesses,
       dwells: dwells, empty: !tracks.length && !dwells.length
     };
   }
@@ -218,7 +233,7 @@
         handle.clear();
         model.tracks.forEach(function (t) { handle.drawTrack(t); });
         if (view.showPoints) handle.drawPoints(model.pts);
-        if (view.showBiz) model.businesses.forEach(function (b) { handle.drawBusiness(b, !!model.active[b.name]); });
+        if (view.showBiz) model.drawBusinesses.forEach(function (b) { handle.drawBusiness(b, !!model.active[b.name]); });
         model.dwells.forEach(function (d) { handle.drawDwell(d); });
         var fitOk = typeof handle.fit === "function" ? handle.fit() : true;
         if (fitOk === false) { mapUnavailable(); return; }

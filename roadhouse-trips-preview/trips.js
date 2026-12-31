@@ -17,13 +17,19 @@
    "Your stores" review lets the driver Rename / Keep a found
    store (graduating it to a normal business) or Remove it —
    removals are remembered by rounded coords in the meta store
-   so they never resurrect. Imports come through the engine's
+   so they never resurrect. The opt-in "Name my stores" button
+   names the top 30 found stores from OpenStreetMap (Overpass,
+   Nominatim fallback; results cached in the meta store) —
+   the only network this feature ever makes, and only on tap.
+   Imports come through the engine's
    convertImport: Google Maps Timeline exports, Takeout files,
    his seed object and raw point arrays all land as points.
    The tracking flag + the auto-cluster signature live in
-   "roadhouse.trips.v1". EVERYTHING stays on this phone — trips,
+   "roadhouse.trips.v1". Trip data stays on this phone — trips,
    miles and tax figures are never sent anywhere (same rule as
-   the rest of RoadHouse).
+   the rest of RoadHouse); the one exception is the naming
+   button above, which sends a store spot's coordinates to
+   OpenStreetMap only when the driver taps it.
 
    Logging goes through the native bridge contract from his
    patched file: window.TripNative with start(callback) /
@@ -55,6 +61,7 @@
   if (!meta || typeof meta !== "object") meta = { tracking: false, autoSig: "" };
   if (!Array.isArray(meta.removedSpots)) meta.removedSpots = [];
   if (typeof meta.grade !== "boolean") meta.grade = false;
+  if (!meta.nameCache || typeof meta.nameCache !== "object") meta.nameCache = {};
   function savePoints() { lsSet(POINTS_KEY, points); }
   function saveBiz() { lsSet(BIZ_KEY, businesses); }
   function saveMeta() { lsSet(META_KEY, meta); }
@@ -237,7 +244,8 @@
   var bizIdxCache = null, bizIdxSig = "";
   function getBizIndex() {
     var sig = pointsSig() + "#" + businesses.map(function (b) {
-      return b.name + "@" + b.lat + "," + b.lon + "/" + (b.radiusMi || 0.12);
+      return b.name + "@" + b.lat + "," + b.lon + "/" + (b.radiusMi || 0.12) +
+        (b.extraPoints ? "+" + b.extraPoints.map(function (x) { return x.lat + "," + x.lon; }).join("+") : "");
     }).join("|");
     if (bizIdxCache && sig === bizIdxSig) return bizIdxCache;
     var days = getDays(), win = {};
@@ -284,6 +292,10 @@
     for (var i = 0; i < businesses.length; i++) {
       var b = businesses[i];
       if (E.haversineMi(lat, lon, b.lat, b.lon) <= (b.radiusMi || 0.12)) return b;
+      var ex = b.extraPoints;
+      if (ex) for (var j = 0; j < ex.length; j++) {
+        if (E.haversineMi(lat, lon, ex[j].lat, ex[j].lon) <= (ex[j].radiusMi || b.radiusMi || 0.12)) return b;
+      }
     }
     return null;
   }
@@ -312,6 +324,7 @@
       name = name.trim();
       if (!name) return;
       b.name = name;
+      if (b.home && name !== "Home") delete b.home; // renamed away from Home: a store again
     }
     delete b.autoCluster;
     saveBiz(); render();
@@ -320,6 +333,162 @@
     recordRemoval(b);
     var i = businesses.indexOf(b);
     if (i >= 0) businesses.splice(i, 1);
+    saveBiz(); render();
+  }
+
+  /* ---------------- store naming (opt-in, OpenStreetMap) ----
+     "Name my stores" is a button the driver taps — never
+     automatic. For the top NAME_TOP pending auto clusters by
+     points it asks OpenStreetMap for the nearest named place:
+     an Overpass query for named POIs within ~150 m first
+     (shop / amenity / leisure preferred, nearest wins), with a
+     Nominatim reverse geocode as fallback. Requests run one
+     at a time with a polite pause. Every answer — including
+     "no name found" — is cached in meta.nameCache by rounded
+     coordinates, so a spot is never looked up twice; a network
+     failure caches nothing and can be retried later. A named
+     store graduates (engine graduateNamedStore): it keeps the
+     name through re-clustering, and a second cluster resolving
+     to the same name within 0.25 mi merges into it. Only the
+     spot coordinates leave the phone, only on this tap. */
+  var NAME_TOP = 30;
+  var namingBusy = false;
+  var nameMsg = "";
+  function autosSorted() {
+    return businesses.filter(function (b) { return b.autoCluster; })
+      .slice().sort(function (a, b) { return (b.pts || 0) - (a.pts || 0); });
+  }
+  function setNameProgress(txt) {
+    nameMsg = txt;
+    var nodes = document.querySelectorAll(".rht-name-progress");
+    for (var i = 0; i < nodes.length; i++) nodes[i].textContent = txt;
+  }
+  function osmJson(url, opts) {
+    return fetch(url, opts).then(function (r) {
+      if (!r.ok) throw new Error("osm http " + r.status);
+      return r.json();
+    });
+  }
+  function overpassName(lat, lon) {
+    var q = "[out:json][timeout:15];(" +
+      'node["name"](around:150,' + lat + "," + lon + ");" +
+      'way["name"](around:150,' + lat + "," + lon + "));out center 60;";
+    return osmJson("https://overpass-api.de/api/interpreter", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "data=" + encodeURIComponent(q)
+    }).then(function (data) {
+      var best = null, bestScore = Infinity;
+      ((data && data.elements) || []).forEach(function (e) {
+        if (!e || !e.tags || !e.tags.name) return;
+        var elat = e.lat != null ? e.lat : (e.center && e.center.lat);
+        var elon = e.lon != null ? e.lon : (e.center && e.center.lon);
+        if (elat == null || elon == null) return;
+        var poi = (e.tags.shop || e.tags.amenity || e.tags.leisure) ? 0 : 1000;
+        var score = poi + E.haversineMi(lat, lon, elat, elon);
+        if (score < bestScore) { bestScore = score; best = String(e.tags.name); }
+      });
+      return best;
+    }, function () { return null; }); // Overpass down -> Nominatim still gets a say
+  }
+  function nominatimName(lat, lon) {
+    return osmJson("https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=" +
+      lat + "&lon=" + lon + "&zoom=18").then(function (d) {
+        return d && d.name ? String(d.name) : null;
+      });
+  }
+  function lookupStoreName(lat, lon) {
+    return overpassName(lat, lon).then(function (n) {
+      if (n) return { name: n, src: "overpass", usedNominatim: false };
+      return nominatimName(lat, lon).then(function (n2) {
+        return { name: n2, src: n2 ? "nominatim" : null, usedNominatim: true };
+      });
+    });
+  }
+  function nameMyStores() {
+    if (namingBusy) return;
+    var top = autosSorted().slice(0, NAME_TOP);
+    if (!top.length) {
+      nameMsg = "No unnamed stores waiting — places you stop at often will show up here after an import.";
+      render();
+      return;
+    }
+    namingBusy = true;
+    var total = top.length, named = 0, merged = 0, noName = 0, failed = 0, i = 0;
+    nameMsg = "Naming stores… 0/" + total;
+    render(); // make sure the progress lines exist in both cards
+    (function step() {
+      if (i >= top.length) {
+        namingBusy = false;
+        var parts = [];
+        if (named) parts.push("named " + named + " store" + (named === 1 ? "" : "s"));
+        if (merged) parts.push(merged + " merged into a store already listed");
+        if (noName) parts.push(noName + " had no named place nearby");
+        if (failed) parts.push(failed + " couldn't be reached — tap Name my stores to try again");
+        nameMsg = parts.length ? "Done — " + parts.join(" · ") + "." : "Done.";
+        saveBiz(); saveMeta(); render();
+        return;
+      }
+      var b = top[i++];
+      if (businesses.indexOf(b) < 0) { step(); return; } // merged into a store named earlier in this pass
+      setNameProgress("Naming stores… " + i + "/" + total);
+      var key = b.lat.toFixed(4) + "," + b.lon.toFixed(4);
+      var cached = meta.nameCache[key];
+      if (cached) {
+        if (cached.name) {
+          var r = E.graduateNamedStore(businesses, b, cached.name);
+          if (r.merged) merged++; else named++;
+          saveBiz();
+        } else noName++;
+        setTimeout(step, 30);
+        return;
+      }
+      lookupStoreName(b.lat, b.lon).then(function (res) {
+        meta.nameCache[key] = { name: res.name, src: res.src };
+        saveMeta();
+        if (res.name) {
+          var r2 = E.graduateNamedStore(businesses, b, res.name);
+          if (r2.merged) merged++; else named++;
+          saveBiz();
+        } else noName++;
+        setTimeout(step, res.usedNominatim ? 1000 : 350); // Nominatim asks 1 req/s
+      }, function () {
+        failed++; // offline / unreachable: cache nothing, retry stays possible
+        setTimeout(step, 350);
+      });
+    })();
+  }
+  function nameButton() {
+    var btn = el("button", "rht-btn accent", "✨ Name my stores");
+    btn.onclick = nameMyStores;
+    return btn;
+  }
+  function nameProgressLine() {
+    var n = el("div", "rht-line rht-name-progress", nameMsg);
+    return n;
+  }
+
+  /* The Home suggestion, cached on a points+businesses
+     signature: the biggest pending cluster whose points are
+     majority overnight. A chip on its review row only —
+     "Name it Home" graduates it flagged as home, and home is
+     excluded from Business Highlights (it is not a store). */
+  var homeCache = null, homeSig = "";
+  function getHomeCandidate() {
+    var autos = businesses.filter(function (b) { return b.autoCluster; });
+    if (!autos.length || !points.length) return null;
+    var sig = pointsSig() + "#" + autos.map(function (b) { return b.lat + "," + b.lon; }).join("|");
+    if (homeCache && sig === homeSig) return homeCache;
+    var eng = points.map(function (p) { return { lat: p.lat, lon: p.lon, t: Date.parse(p.time) }; })
+      .filter(function (p) { return isFinite(p.t); });
+    homeCache = E.homeCandidate(eng, businesses);
+    homeSig = sig;
+    return homeCache;
+  }
+  function nameHome(b) {
+    b.name = "Home";
+    b.home = true;
+    delete b.autoCluster;
     saveBiz(); render();
   }
 
@@ -374,6 +543,7 @@
   var importMsg = "";
   var storesMsg = "";
   var storesExpanded = false;
+  var bizExpanded = false;
   function appendPoints(incoming) {
     var seen = {};
     points.forEach(function (p) { seen[p.time + "|" + p.lat + "|" + p.lon] = true; });
@@ -521,9 +691,21 @@
 
     /* Business highlights for the period (his card) — top 8
        by trips touched, never the whole set as one text blob:
-       a full-history month can touch dozens of stores. */
+       a full-history month can touch dozens of stores. Only
+       the majors read here: Home is not a store, and pending
+       clusters below the top NAME_TOP are the long tail —
+       they stay in the review list, out of the highlights. */
+    var autosAll = autosSorted();
+    var topAutoSet = new Set(autosAll.slice(0, NAME_TOP));
+    var bizByName = {};
+    businesses.forEach(function (b) { if (!bizByName[b.name]) bizByName[b.name] = b; });
     var bc = card("Business Highlights");
-    var hits = bizHitsForPeriod(period, mode);
+    var hits = bizHitsForPeriod(period, mode).filter(function (h) {
+      var b = bizByName[h.name];
+      if (!b) return true;
+      if (b.home) return false;
+      return !b.autoCluster || topAutoSet.has(b);
+    });
     var htxt = hits.length
       ? hits.slice(0, 8).map(function (h) { return h.name; }).join(" • ")
       : "No business stops in selected period.";
@@ -576,12 +758,15 @@
        as autoCluster entries), ranked by how many fixes
        landed there. Rename / Keep graduate a store into a
        normal business; Remove drops it for good. */
-    var autos = businesses.filter(function (b) { return b.autoCluster; })
-      .slice().sort(function (a, b2) { return (b2.pts || 0) - (a.pts || 0); });
+    var autos = autosAll;
     if (autos.length) {
       var sc = card("Your stores");
       sc.id = "rht-stores";
       sc.appendChild(el("div", "rht-note", "Found in your trip history — name them so your trips tag themselves."));
+      sc.appendChild(nameButton());
+      sc.appendChild(el("div", "rht-note", "Naming looks up your top " + NAME_TOP + " spots on OpenStreetMap — only those spots' coordinates are sent, only when you tap."));
+      if (nameMsg) sc.appendChild(nameProgressLine());
+      var homeBiz = getHomeCandidate();
       /* Pending candidates only (kept stores graduate out of
          the autoCluster set), biggest first, first screen
          capped at 25 rows — a full history can hold more
@@ -603,6 +788,14 @@
         db.onclick = function () { removeAutoBiz(b); };
         acts.appendChild(rb); acts.appendChild(kb); acts.appendChild(db);
         row.appendChild(acts);
+        if (homeBiz && b === homeBiz) {
+          var chip = el("div", "rht-home-chip");
+          chip.appendChild(el("span", null, "🏠 Looks like home"));
+          var hb = el("button", "rht-mini", "Name it Home");
+          hb.onclick = function () { nameHome(b); };
+          chip.appendChild(hb);
+          row.appendChild(chip);
+        }
         sc.appendChild(row);
       });
       if (!storesExpanded && autos.length > 25) {
@@ -612,20 +805,35 @@
       }
     }
 
-    /* Businesses (his list + pin) */
+    /* Businesses (his list + pin). Capped like the stores
+       review — with a full history this list runs to hundreds
+       of rows, and an uncapped card made the panel tens of
+       thousands of pixels tall (on a phone the part of that
+       giant layer past the screen-paint limit showed as a
+       long blank stretch after the last card). */
     var bz = card("Businesses");
-    businesses.forEach(function (b, idx) {
+    bz.appendChild(nameButton());
+    if (nameMsg) bz.appendChild(nameProgressLine());
+    var shownBiz = bizExpanded ? businesses : businesses.slice(0, 25);
+    shownBiz.forEach(function (b) {
       var row = el("div", "rht-row");
       row.appendChild(el("div", "rht-row-main", b.name));
       row.appendChild(el("div", "rht-row-sub", b.lat.toFixed(4) + ", " + b.lon.toFixed(4) + " · radius " + (b.radiusMi || 0.12) + " mi" + (b.autoCluster ? " · auto dwell spot" : "")));
       var del = el("button", "rht-mini danger", "Remove");
       del.onclick = function () {
         if (b.autoCluster) recordRemoval(b);
-        businesses.splice(idx, 1); saveBiz(); render();
+        var idx = businesses.indexOf(b);
+        if (idx >= 0) businesses.splice(idx, 1);
+        saveBiz(); render();
       };
       row.appendChild(del);
       bz.appendChild(row);
     });
+    if (!bizExpanded && businesses.length > 25) {
+      var showAllBiz = el("button", "rht-btn ghost", "Show all " + businesses.length + " businesses");
+      showAllBiz.onclick = function () { bizExpanded = true; render(); };
+      bz.appendChild(showAllBiz);
+    }
     var pin = el("button", "rht-btn ghost", "+ Pin Last Fix as Business");
     pin.onclick = pinLastFix;
     bz.appendChild(pin);
@@ -706,6 +914,9 @@
       ".rht-dayrow{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:11px 4px;border:0;border-bottom:1px solid var(--border,#343a44);background:none;color:var(--text,#f3ead8);font-size:15px;cursor:pointer}" +
       ".rht-dayrow-n{color:var(--dim,#a89a83);font-size:13px}" +
       ".rht-actions{display:flex;gap:6px;flex-wrap:wrap}" +
+      ".rht-home-chip{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:13px;color:var(--dim,#a89a83)}" +
+      ".rht-home-chip .rht-mini{margin-top:0}" +
+      ".rht-name-progress{margin-top:6px}" +
       ".rht-details{margin:10px 0;border:1px solid var(--border,#343a44);border-radius:10px;padding:10px 12px;background:var(--surface-2,#262b33)}" +
       ".rht-details summary{font-size:15px;font-weight:600;cursor:pointer;padding:4px 0}" +
       ".rht-steps{margin-top:8px;display:flex;flex-direction:column;gap:6px}" +

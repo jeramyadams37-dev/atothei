@@ -22,7 +22,9 @@
     create: function (container) {
       if (!window.L) return null;
       var map = L.map(container).setView([39.765, -89.70], 11);
-      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19 }).addTo(map);
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19, attribution: "© OpenStreetMap contributors"
+      }).addTo(map);
       var trackLayer = L.layerGroup().addTo(map);
       var pointsLayer = L.layerGroup().addTo(map);
       var bizLayer = L.layerGroup().addTo(map);
