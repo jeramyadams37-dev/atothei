@@ -122,24 +122,12 @@
     return { points: points, businesses: businesses, meta: meta };
   }
 
-  /* Mirrors trips.js spotLabel(): business at the spot wins, then
-     a user-named spot within 100 m, then the dwell cluster number. */
-  function nameFor(lat, lon, meta) {
-    var best = null, bestD = 1e9;
-    meta.namedSpots.forEach(function (n) {
-      var d = E.distM(n, { lat: lat, lon: lon });
-      if (d <= 100 && d < bestD) { bestD = d; best = n; }
-    });
-    return best ? best.name : null;
-  }
-  function spotLabel(lat, lon, clusters, businesses, meta) {
-    var biz = E.matchBusiness(lat, lon, businesses);
-    if (biz) return biz;
-    var nm = nameFor(lat, lon, meta);
-    if (nm) return nm;
-    for (var i = 0; i < clusters.length; i++)
-      if (E.distM(clusters[i], { lat: lat, lon: lon }) <= 100) return "Dwell Spot #" + clusters[i].id;
-    return "Dwell Spot";
+  /* Mirrors trips.js spotLabel(): in his model a spot is
+     labelled by the business that contains it — dwell spots
+     included, since they ARE businesses (autoCluster entries
+     in the same list, drawn below as business circles). */
+  function spotLabel(lat, lon, businesses) {
+    return E.matchBusiness(lat, lon, businesses) || "Dwell Spot";
   }
 
   /* Everything the map draws for one period, computed with the
@@ -151,7 +139,6 @@
       .sort(function (a, b) { return a.t - b.t; });
     var clean = E.dedup(eng);
     var days = E.processPoints(eng).days;
-    var clusters = E.clusterDwells(days);
     if (!period) {
       var keys = Object.keys(days).sort();
       period = keys.length ? periodOf(keys[keys.length - 1], mode) : periodOf(E.dateKey(Date.now()), mode);
@@ -186,7 +173,7 @@
         if (!s.dwell) return;
         dwells.push({
           lat: s.lat, lon: s.lon,
-          label: spotLabel(s.lat, s.lon, clusters, st.businesses, st.meta),
+          label: spotLabel(s.lat, s.lon, st.businesses),
           sub: hm(s.startTs) + " → " + hm(s.endTs) + " · " + s.durationMin + " min dwell"
         });
       });

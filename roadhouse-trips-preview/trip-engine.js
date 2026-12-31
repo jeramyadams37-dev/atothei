@@ -5,25 +5,36 @@
 
    Pipeline (per calendar day, local time):
      raw fixes -> dedup (drift guard) -> segmentation -> trips + stops
-     stops >= 10 min -> dwell spots (clustered across days by caller)
+   Dwell spots are NOT derived from stops: they are his
+   clusterDwellBusinesses() over ALL points (greedy centroid
+   clustering), merged into the businesses list by the caller —
+   a dwell spot IS a business, matched like any other.
 
-   Rules ported from Jeramy's own Trip Toggle code
-   (~/trip-toggle-ref/index.html, pasted Dec 31, 2026) — his
-   working logic wins wherever it differs from the original brief:
-   - Dedup (his dedup()): drop a fix only when it is < 5 s after
-     AND < 0.01 mi from the previous KEPT fix.
+   Rules ported from Jeramy's own Trip Toggle code — the REAL
+   patched file (~/trip-toggle-ref/index-patched.html, received
+   Dec 31, 2026), which supersedes the stale copy the first port
+   was built from. His working logic wins wherever it differs:
+   - Dedup (his dedup()): drop a fix when dt <= 0, or when it is
+     < 5 s after AND < 0.01 mi from the previous KEPT fix.
    - Segmentation (his rule): a new trip starts when the gap
      between consecutive fixes is >= 20 minutes.
    - Layered on top (from the brief, not in his file): stationary
      detection — fixes staying within a 25 m drift radius for
      > 5 minutes also end the trip; the stationary period / fix
-     gap becomes a stop. Stops >= 10 minutes are dwell spots,
-     clustered across days and numbered.
+     gap becomes a stop. Stops >= 10 minutes are flagged dwell
+     (a per-day event marker only — persistent dwell SPOTS are
+     the clustered businesses below).
+   - Dwell (his clusterDwellBusinesses()): greedy centroid
+     clustering over all points — the first cluster whose
+     centroid is within 0.06 mi absorbs the point (centroid
+     moves); clusters with >= 8 points become businesses named
+     "Dwell Spot #N (count pts)", radiusMi 0.08, autoCluster.
    - Distance: haversine over the trip's fixes.
    - IRS rate (his irsRateFor(), IRS-verified): by trip start —
        2027 and later $0.765/mi; 2026 from Jul 1 $0.76, before
        $0.725; 2025 $0.70; before 2025 $0.67 fallback.
-     (His file compares 2026 against Jul 1 00:00 UTC; kept as-is.)
+     (His patched file compares 2026 against LOCAL Jul 1 —
+     new Date(2026, 6, 1); adopted.)
    - Deduction per trip = miles x rate for its start.
    - Businesses (his DEFAULT_BIZ + matchBusiness()): first
      business whose radius (default 0.12 mi) contains the point. */
@@ -45,12 +56,13 @@
   }
   function distM(a, b) { return haversineMi(a.lat, a.lon, b.lat, b.lon) * 1609.344; }
 
-  /* His irsRateFor(), verbatim semantics: the 2026 split compares
-     against Jul 1 2026 00:00 UTC, exactly as in his file. */
+  /* His irsRateFor(), verbatim semantics from the patched file:
+     the 2026 split compares against LOCAL Jul 1 2026 —
+     new Date(2026, 6, 1) — not UTC. */
   function rateForTs(ts) {
     var y = new Date(ts).getFullYear();
     if (y >= 2027) return 0.765;
-    if (y === 2026) return ts >= Date.UTC(2026, 6, 1) ? 0.76 : 0.725;
+    if (y === 2026) return ts >= new Date(2026, 6, 1).getTime() ? 0.76 : 0.725;
     if (y === 2025) return 0.70;
     return 0.67;
   }
@@ -59,8 +71,9 @@
   function pad2(n) { return (n < 10 ? "0" : "") + n; }
   function dateKey(ts) { var d = new Date(ts); return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
 
-  /* His dedup(), verbatim rule: drop a fix only when it is < 5 s
-     after AND < 0.01 mi from the previous KEPT fix.
+  /* His dedup(), verbatim rule from the patched file: drop a fix
+     when dt <= 0 (same/earlier timestamp than the previous KEPT
+     fix), or when it is < 5 s after AND < 0.01 mi from it.
      points: [{lat, lon, t}] (t = ms epoch), sorted by t. */
   function dedup(points) {
     var out = [];
@@ -70,7 +83,7 @@
       if (!prev) { out.push(p); continue; }
       var dt = (p.t - prev.t) / 1000;
       var dist = haversineMi(prev.lat, prev.lon, p.lat, p.lon);
-      if (dt < 5 && dist < 0.01) continue;
+      if (dt <= 0 || (dt < 5 && dist < 0.01)) continue;
       out.push(p);
     }
     return out;
@@ -216,9 +229,11 @@
       var parts = dateStr.split("-");
       var y = +parts[0], mo = +parts[1], d = +parts[2];
       arr.forEach(function (row) {
-        if (!row || row.length < 3) return;
-        var hms = String(row[2]).split(":");
-        var t = new Date(y, mo - 1, d, +hms[0] || 0, +hms[1] || 0, +hms[2] || 0).getTime();
+        if (!row || row.length < 2) return;
+        // His parseDaySlot(): missing time defaults to "00:00",
+        // seconds are not carried (Date built with 0 seconds).
+        var hms = String(row[2] == null ? "00:00" : row[2]).split(":");
+        var t = new Date(y, mo - 1, d, +hms[0] || 0, +hms[1] || 0, 0).getTime();
         if (isFinite(t)) all.push({ lat: +row[0], lon: +row[1], t: t });
       });
     });
@@ -226,41 +241,54 @@
   }
   function parseSeed(seed) { return processPoints(seedToPoints(seed)); }
 
-  /* Cluster dwell stops across days: greedy, a stop joins the first
-     cluster whose centroid is within radiusM (default 100 m).
-     Returns [{id, lat, lon, visits, totalMin, firstDate, lastDate}]
-     in first-seen order; ids are "Dwell Spot #N" numbering. */
-  function clusterDwells(days, radiusM) {
-    radiusM = radiusM || 100;
+  /* His clusterDwellBusinesses(), verbatim algorithm from the
+     patched file: greedy centroid clustering over ALL points
+     (iterated in the order given — callers pass time order).
+     The first cluster whose running centroid is within radiusMi
+     (default 0.06 mi) absorbs the point and its centroid moves;
+     clusters reaching minSamples (default 8) points become
+     businesses: {name: "Dwell Spot #N (count pts)", lat, lon
+     (6 dp), radiusMi: 0.08, autoCluster: true}, numbered in
+     first-seen order among the qualifying clusters. The caller
+     merges these into the businesses list, replacing prior
+     autoCluster entries and keeping manual ones — a dwell spot
+     IS a business, matched by matchBusiness() like any other.
+     points: [{lat, lon, ...}] (extra fields ignored). */
+  function clusterDwellBusinesses(points, radiusMi, minSamples) {
+    radiusMi = radiusMi == null ? 0.06 : radiusMi;
+    minSamples = minSamples == null ? 8 : minSamples;
     var clusters = [];
-    Object.keys(days).sort().forEach(function (k) {
-      (days[k].stops || []).forEach(function (s) {
-        if (!s.dwell) return;
-        var hit = null;
-        for (var i = 0; i < clusters.length; i++) {
-          if (distM(clusters[i], s) <= radiusM) { hit = clusters[i]; break; }
-        }
-        if (!hit) {
-          hit = { id: clusters.length + 1, lat: s.lat, lon: s.lon, visits: 0, totalMin: 0, firstDate: s.date, lastDate: s.date };
-          clusters.push(hit);
-        }
-        // running centroid
-        hit.lat = (hit.lat * hit.visits + s.lat) / (hit.visits + 1);
-        hit.lon = (hit.lon * hit.visits + s.lon) / (hit.visits + 1);
-        hit.visits++;
-        hit.totalMin += s.durationMin;
-        if (s.date < hit.firstDate) hit.firstDate = s.date;
-        if (s.date > hit.lastDate) hit.lastDate = s.date;
-      });
+    (points || []).forEach(function (p) {
+      var hit = null;
+      for (var i = 0; i < clusters.length; i++) {
+        if (haversineMi(p.lat, p.lon, clusters[i].lat, clusters[i].lon) <= radiusMi) { hit = clusters[i]; break; }
+      }
+      if (hit) {
+        hit.count += 1;
+        hit.lat = (hit.lat * (hit.count - 1) + p.lat) / hit.count;
+        hit.lon = (hit.lon * (hit.count - 1) + p.lon) / hit.count;
+      } else {
+        clusters.push({ lat: p.lat, lon: p.lon, count: 1 });
+      }
     });
-    return clusters;
+    return clusters.filter(function (c) { return c.count >= minSamples; })
+      .map(function (c, idx) {
+        return {
+          name: "Dwell Spot #" + (idx + 1) + " (" + c.count + " pts)",
+          lat: Number(c.lat.toFixed(6)),
+          lon: Number(c.lon.toFixed(6)),
+          radiusMi: 0.08,
+          autoCluster: true
+        };
+      });
   }
 
   var api = {
     haversineMi: haversineMi, distM: distM,
     rateForDate: rateForDate, rateForTs: rateForTs, dateKey: dateKey,
     dedup: dedup, processDay: processDay, processPoints: processPoints,
-    parseSeed: parseSeed, seedToPoints: seedToPoints, clusterDwells: clusterDwells,
+    parseSeed: parseSeed, seedToPoints: seedToPoints,
+    clusterDwellBusinesses: clusterDwellBusinesses,
     DEFAULT_BIZ: DEFAULT_BIZ, matchBusiness: matchBusiness,
     DRIFT_M: DRIFT_M, STILL_MS: STILL_MS, GAP_MS: GAP_MS, DWELL_MS: DWELL_MS
   };

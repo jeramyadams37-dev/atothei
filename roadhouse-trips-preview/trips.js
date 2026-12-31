@@ -3,18 +3,29 @@
    sharing.js / overlay-link.js. Engine: trip-engine.js
    (window.TripEngine), ported from Jeramy's own Trip Toggle code.
 
-   Data model is HIS, verbatim: points live in localStorage
-   "trip_toggle_points_v1" as {time ISO, lat, lon}; businesses in
-   "trip_toggle_biz_v1" (defaults: his 4 Springfield stops).
-   Dwell-spot names + the tracking flag live in "roadhouse.trips.v1".
-   EVERYTHING stays on this phone — trips, miles and tax figures
-   are never sent anywhere (same rule as the rest of RoadHouse).
+   Data model is HIS, verbatim (real patched file,
+   ~/trip-toggle-ref/index-patched.html): points live in
+   localStorage "trip_toggle_points_v1" as {time ISO, lat, lon};
+   businesses in "trip_toggle_biz_v1" (defaults: his 4 Springfield
+   stops). Dwell spots ARE businesses: his
+   clusterDwellBusinesses() runs over all points and the results
+   (autoCluster: true) are merged into the same businesses list,
+   replacing prior auto entries and keeping manual ones. The
+   tracking flag + the auto-cluster signature live in
+   "roadhouse.trips.v1". EVERYTHING stays on this phone — trips,
+   miles and tax figures are never sent anywhere (same rule as
+   the rest of RoadHouse).
 
-   Logging goes through the TripTracker adapter below. This build's
-   adapter is the interim web logger (geolocation.watchPosition,
-   his options). The native Capacitor background-geolocation
-   bridge is a later step: it only replaces TripTracker's
-   start/stop internals; the engine and this UI stay as they are. */
+   Logging goes through the native bridge contract from his
+   patched file: window.TripNative with start(callback) /
+   stop(), the callback receiving fixes {lat, lon, time}, and
+   window._nativeTracking tracking state. Until the native
+   Capacitor background-geolocation bridge lands, this file
+   installs a web implementation of that exact contract
+   (geolocation.watchPosition, his options) when no native
+   bridge is present — the native step only has to provide
+   window.TripNative first; the engine and this UI stay as
+   they are. */
 (function () {
   "use strict";
   var E = window.TripEngine;
@@ -31,11 +42,29 @@
   var businesses = lsJson(BIZ_KEY, null);
   if (!Array.isArray(businesses) || !businesses.length)
     businesses = E.DEFAULT_BIZ.map(function (b) { return { name: b.name, lat: b.lat, lon: b.lon, radiusMi: b.radiusMi }; });
-  var meta = lsJson(META_KEY, { namedSpots: [], tracking: false });
-  if (!meta || !Array.isArray(meta.namedSpots)) meta = { namedSpots: [], tracking: false };
+  var meta = lsJson(META_KEY, { tracking: false, autoSig: "" });
+  if (!meta || typeof meta !== "object") meta = { tracking: false, autoSig: "" };
   function savePoints() { lsSet(POINTS_KEY, points); }
   function saveBiz() { lsSet(BIZ_KEY, businesses); }
   function saveMeta() { lsSet(META_KEY, meta); }
+
+  /* His dwell model: cluster ALL points into auto businesses
+     and merge — prior autoCluster entries are replaced, manual
+     businesses (defaults + pins + renames) are kept. Recomputed
+     when the points signature changes (boot, seed load, import),
+     mirroring his seed-time clustering + persistence. */
+  function pointsSig() { return points.length + "|" + (points.length ? points[points.length - 1].time : ""); }
+  function refreshAutoBiz(force) {
+    var sig = pointsSig();
+    if (!force && meta.autoSig === sig) return;
+    meta.autoSig = sig;
+    var eng = points.map(function (p) { return { lat: p.lat, lon: p.lon, t: Date.parse(p.time) }; })
+      .filter(function (p) { return isFinite(p.t); })
+      .sort(function (a, b) { return a.t - b.t; });
+    var auto = E.clusterDwellBusinesses(eng);
+    businesses = businesses.filter(function (b) { return !b.autoCluster; }).concat(auto);
+    saveBiz(); saveMeta();
+  }
 
   /* Derived days, cached on a points signature. */
   var daysCache = null, daysSig = "";
@@ -49,42 +78,60 @@
     return daysCache;
   }
 
-  /* ---------------- TripTracker adapter ----------------
-     start(onPoint) / stop() / isOn(). The native background
-     plugin bridge replaces ONLY this object's internals. */
+  /* ---------------- TripNative bridge ----------------
+     His patched file's contract, verbatim: the toggle prefers
+     window.TripNative.start(callback) / window.TripNative.stop()
+     when a native bridge provides them, and tracks state in
+     window._nativeTracking. The callback receives fixes
+     {lat, lon, time} (time = ISO string). When no native bridge
+     is present (this build, the preview), install a web
+     implementation of the same contract on watchPosition with
+     his options; the native Capacitor bridge later only has to
+     register window.TripNative before this script runs. */
   var gpsErr = "";
-  var TripTracker = {
-    _watchId: null, _onPoint: null,
-    start: function (onPoint) {
-      this._onPoint = onPoint;
-      if (this._watchId != null) return true;
-      if (!navigator.geolocation) { gpsErr = "Geolocation unavailable"; return false; }
-      var self = this;
-      this._watchId = navigator.geolocation.watchPosition(function (pos) {
-        gpsErr = "";
-        if (self._onPoint) self._onPoint({ lat: pos.coords.latitude, lon: pos.coords.longitude, t: pos.timestamp || Date.now() });
-      }, function (e) { gpsErr = "GPS: " + e.message; if (self._onPoint) self._onPoint(null); },
-        { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
-      return true;
-    },
-    stop: function () {
-      if (this._watchId != null && navigator.geolocation) navigator.geolocation.clearWatch(this._watchId);
-      this._watchId = null;
-    },
-    isOn: function () { return this._watchId != null; }
-  };
-  window.TripTracker = TripTracker;
+  var TripNative = window.TripNative;
+  if (!TripNative || typeof TripNative.start !== "function") {
+    var webWatchId = null, webCb = null;
+    TripNative = {
+      start: function (cb) {
+        webCb = cb;
+        window._nativeTracking = true;
+        if (webWatchId != null) return Promise.resolve(true);
+        if (!navigator.geolocation) {
+          gpsErr = "Geolocation unavailable";
+          window._nativeTracking = false;
+          return Promise.resolve(false);
+        }
+        webWatchId = navigator.geolocation.watchPosition(function (pos) {
+          gpsErr = "";
+          if (webCb) webCb({ lat: pos.coords.latitude, lon: pos.coords.longitude, time: new Date(pos.timestamp || Date.now()).toISOString() });
+        }, function (e) { gpsErr = "GPS: " + e.message; renderStatus(); },
+          { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
+        return Promise.resolve(true);
+      },
+      stop: function () {
+        if (webWatchId != null && navigator.geolocation) navigator.geolocation.clearWatch(webWatchId);
+        webWatchId = null;
+        window._nativeTracking = false;
+        return Promise.resolve();
+      }
+    };
+    window.TripNative = TripNative;
+  }
+  if (typeof window._nativeTracking !== "boolean") window._nativeTracking = false;
+  window.TripTracker = TripNative; // alias: the bridge under its old port name
 
+  /* His recordFix(): every fix is stored as {time, lat, lon};
+     the engine dedups at read time. */
   function onPoint(p) {
     if (!p) { renderStatus(); return; }
-    // His logger stores every fix; the engine dedups at read time.
-    points.push({ time: new Date(p.t).toISOString(), lat: p.lat, lon: p.lon });
+    points.push({ time: p.time || new Date().toISOString(), lat: Number(p.lat), lon: Number(p.lon) });
     savePoints();
     if (panelOpen) render();
   }
   function setTracking(on) {
     meta.tracking = !!on;
-    if (on) TripTracker.start(onPoint); else TripTracker.stop();
+    if (on) TripNative.start(onPoint); else TripNative.stop();
     saveMeta();
     render();
   }
@@ -139,30 +186,39 @@
     });
     return Object.keys(hits);
   }
-  function nameFor(lat, lon) {
-    var best = null, bestD = 1e9;
-    meta.namedSpots.forEach(function (n) {
-      var d = E.distM(n, { lat: lat, lon: lon });
-      if (d <= 100 && d < bestD) { bestD = d; best = n; }
-    });
-    return best ? best.name : null;
+  /* In his model a spot is labelled by the business that
+     contains it — dwell spots included, since they ARE
+     businesses (autoCluster entries in the same list). */
+  function spotLabel(lat, lon) {
+    return E.matchBusiness(lat, lon, businesses) || "Dwell Spot";
   }
-  function spotLabel(lat, lon, clusters) {
-    var biz = E.matchBusiness(lat, lon, businesses);
-    if (biz) return biz;
-    var nm = nameFor(lat, lon);
-    if (nm) return nm;
-    for (var i = 0; i < clusters.length; i++)
-      if (E.distM(clusters[i], { lat: lat, lon: lon }) <= 100) return "Dwell Spot #" + clusters[i].id;
-    return "Dwell Spot";
+  function bizAt(lat, lon) {
+    for (var i = 0; i < businesses.length; i++) {
+      var b = businesses[i];
+      if (E.haversineMi(lat, lon, b.lat, b.lon) <= (b.radiusMi || 0.12)) return b;
+    }
+    return null;
   }
+  /* Naming a spot = naming the business there: rename the
+     business whose radius contains the spot, or pin a new
+     manual business at the spot (his "+ Pin Last Fix" model). */
   function nameSpot(lat, lon) {
-    var name = window.prompt("Name this spot (e.g. Walmart Springfield):", nameFor(lat, lon) || "");
+    var existing = bizAt(lat, lon);
+    var name = window.prompt("Name this spot (e.g. Walmart Springfield):", existing ? existing.name : "");
     if (name == null) return;
     name = name.trim();
-    meta.namedSpots = meta.namedSpots.filter(function (n) { return E.distM(n, { lat: lat, lon: lon }) > 100; });
-    if (name) meta.namedSpots.push({ lat: lat, lon: lon, name: name });
-    saveMeta(); render();
+    if (!name) return;
+    if (existing) existing.name = name;
+    else businesses.push({ name: name, lat: lat, lon: lon, radiusMi: 0.12 });
+    saveBiz(); render();
+  }
+  function renameBiz(b) {
+    var name = window.prompt("Business name:", b.name);
+    if (name == null) return;
+    name = name.trim();
+    if (!name) return;
+    b.name = name;
+    saveBiz(); render();
   }
 
   /* ---------------- exports ---------------- */
@@ -196,28 +252,57 @@
     download("roadhouse-mileage-report.csv", lines.join("\n"));
   }
 
-  /* ---------------- import (timeline_seed.json) ---------------- */
+  /* ---------------- import ----------------
+     His file-picker import, both shapes, from the patched file:
+       - a raw array of {time, lat, lon} points (kept when lat/lon
+         are numbers and time is present), or
+       - the day-keyed seed object {"YYYY-MM-DD": [[lat, lon,
+         "HH:MM"], ...]} (timeline_seed.json).
+     File import APPENDS (concatenates), like his; exact duplicate
+     fixes already stored are skipped so re-importing the same
+     file doesn't double the history. His auto-seed path is the
+     opposite: it REPLACES, and only runs when storage is empty
+     (see seedFromTimeline below). After either path, the auto
+     dwell businesses are re-clustered and merged, as in his
+     seedFromTimeline(). */
   var importMsg = "";
+  function appendPoints(incoming) {
+    var seen = {};
+    points.forEach(function (p) { seen[p.time + "|" + p.lat + "|" + p.lon] = true; });
+    var added = 0;
+    incoming.forEach(function (p) {
+      var key = p.time + "|" + p.lat + "|" + p.lon;
+      if (seen[key]) return;
+      seen[key] = true;
+      points.push(p);
+      added++;
+    });
+    points.sort(function (a, b) { return Date.parse(a.time) - Date.parse(b.time); });
+    savePoints();
+    return added;
+  }
   function importFile(file) {
     var rd = new FileReader();
     rd.onload = function () {
       try {
-        var seed = JSON.parse(rd.result);
-        var incoming = E.seedToPoints(seed);
-        var seen = {};
-        points.forEach(function (p) { seen[p.time + "|" + p.lat + "|" + p.lon] = true; });
-        var added = 0;
-        incoming.forEach(function (p) {
-          var iso = new Date(p.t).toISOString(), key = iso + "|" + p.lat + "|" + p.lon;
-          if (seen[key]) return;
-          seen[key] = true;
-          points.push({ time: iso, lat: p.lat, lon: p.lon });
-          added++;
-        });
-        points.sort(function (a, b) { return Date.parse(a.time) - Date.parse(b.time); });
-        savePoints();
-        var dayCount = Object.keys(seed).length;
-        importMsg = "Imported " + added + " fixes across " + dayCount + " day" + (dayCount === 1 ? "" : "s") + " — history merged on this phone.";
+        var data = JSON.parse(rd.result);
+        var incoming = [], dayCount = 0;
+        if (Array.isArray(data)) {
+          data.forEach(function (p) {
+            if (p && typeof p.lat === "number" && typeof p.lon === "number" && p.time)
+              incoming.push({ time: p.time, lat: p.lat, lon: p.lon });
+          });
+        } else if (data && typeof data === "object") {
+          dayCount = Object.keys(data).length;
+          E.seedToPoints(data).forEach(function (p) {
+            incoming.push({ time: new Date(p.t).toISOString(), lat: p.lat, lon: p.lon });
+          });
+        }
+        var added = appendPoints(incoming);
+        refreshAutoBiz(true);
+        importMsg = "Imported " + added + " fixes" +
+          (dayCount ? " across " + dayCount + " day" + (dayCount === 1 ? "" : "s") : "") +
+          " — history merged on this phone.";
         var keys = Object.keys(getDays()).sort();
         if (keys.length) cursor = keys[keys.length - 1];
         render();
@@ -227,6 +312,27 @@
       }
     };
     rd.readAsText(file);
+  }
+
+  /* His seedFromTimeline(): when no points are stored yet, try
+     to load ./timeline_seed.json sitting next to the app and
+     REPLACE the (empty) store with it, then cluster dwell
+     businesses. In the RoadHouse app there is no seed file, so
+     this quietly does nothing; in a folder/preview deployment
+     with the seed beside the page it behaves exactly like his. */
+  function seedFromTimeline() {
+    if (points.length || typeof fetch !== "function") return;
+    fetch("./timeline_seed.json", { cache: "no-store" }).then(function (res) {
+      return res && res.ok ? res.json() : null;
+    }).then(function (grouped) {
+      if (!grouped || points.length) return;
+      var seeded = E.seedToPoints(grouped);
+      if (!seeded.length) return;
+      points = seeded.map(function (p) { return { time: new Date(p.t).toISOString(), lat: p.lat, lon: p.lon }; });
+      savePoints();
+      refreshAutoBiz(true);
+      if (panelOpen) render();
+    }).catch(function () {});
   }
 
   /* His "+ Pin Last Fix": name the latest fix as a business. */
@@ -250,7 +356,7 @@
   function renderStatus() {
     var s = document.getElementById("rht-status");
     if (!s) return;
-    s.textContent = gpsErr || (TripTracker.isOn() ? "Recording (" + points.length + " pts)" : (points.length ? points.length + " pts stored" : "Idle"));
+    s.textContent = gpsErr || (window._nativeTracking ? "Recording (" + points.length + " pts)" : (points.length ? points.length + " pts stored" : "Idle"));
   }
 
   function card(title) {
@@ -264,13 +370,12 @@
     if (!body) return;
     body.innerHTML = "";
     var days = getDays();
-    var clusters = E.clusterDwells(days);
 
     /* Tracking */
     var tc = card(null);
-    var on = TripTracker.isOn();
+    var on = !!window._nativeTracking;
     var tbtn = el("button", "rht-toggle " + (on ? "on" : "off"), on ? "Tracking: ON" : "Tracking: OFF");
-    tbtn.onclick = function () { setTracking(!TripTracker.isOn()); };
+    tbtn.onclick = function () { setTracking(!window._nativeTracking); };
     tc.appendChild(tbtn);
     var st = el("div", "rht-status"); st.id = "rht-status";
     tc.appendChild(st);
@@ -327,9 +432,9 @@
         d.stops.forEach(function (s) {
           var row = el("div", "rht-row");
           if (s.dwell) {
-            row.appendChild(el("div", "rht-row-main", "📍 " + spotLabel(s.lat, s.lon, clusters)));
+            row.appendChild(el("div", "rht-row-main", "📍 " + spotLabel(s.lat, s.lon)));
             row.appendChild(el("div", "rht-row-sub", hm(s.startTs) + " → " + hm(s.endTs) + " · " + s.durationMin + " min dwell"));
-            var nb = el("button", "rht-mini", nameFor(s.lat, s.lon) ? "Rename" : "Name this spot");
+            var nb = el("button", "rht-mini", bizAt(s.lat, s.lon) ? "Rename" : "Name this spot");
             nb.onclick = function () { nameSpot(s.lat, s.lon); };
             row.appendChild(nb);
           } else {
@@ -351,17 +456,20 @@
       });
     }
 
-    /* Dwell spots, all time */
+    /* Dwell spots — his model: the autoCluster businesses
+       (clusterDwellBusinesses over all points), living in the
+       same businesses list and matched like any business. */
     var sc = card("Dwell Spots");
-    if (!clusters.length) {
-      sc.appendChild(el("div", "rht-line dim", "No dwell spots yet — stops of 10+ minutes land here."));
+    var autos = businesses.filter(function (b) { return b.autoCluster; });
+    if (!autos.length) {
+      sc.appendChild(el("div", "rht-line dim", "No dwell spots yet — 8+ fixes within ~100 m of one place become a spot after import."));
     } else {
-      clusters.forEach(function (c) {
+      autos.forEach(function (b) {
         var row = el("div", "rht-row");
-        row.appendChild(el("div", "rht-row-main", spotLabel(c.lat, c.lon, clusters)));
-        row.appendChild(el("div", "rht-row-sub", c.visits + " visit" + (c.visits === 1 ? "" : "s") + " · " + c.totalMin + " min total · " + c.firstDate + (c.lastDate !== c.firstDate ? " → " + c.lastDate : "")));
-        var nb = el("button", "rht-mini", nameFor(c.lat, c.lon) ? "Rename" : "Name this spot");
-        nb.onclick = function () { nameSpot(c.lat, c.lon); };
+        row.appendChild(el("div", "rht-row-main", "📍 " + b.name));
+        row.appendChild(el("div", "rht-row-sub", b.lat.toFixed(4) + ", " + b.lon.toFixed(4) + " · auto dwell spot · radius " + (b.radiusMi || 0.08) + " mi"));
+        var nb = el("button", "rht-mini", "Rename");
+        nb.onclick = function () { renameBiz(b); };
         row.appendChild(nb);
         sc.appendChild(row);
       });
@@ -372,7 +480,7 @@
     businesses.forEach(function (b, idx) {
       var row = el("div", "rht-row");
       row.appendChild(el("div", "rht-row-main", b.name));
-      row.appendChild(el("div", "rht-row-sub", b.lat.toFixed(4) + ", " + b.lon.toFixed(4) + " · radius " + (b.radiusMi || 0.12) + " mi"));
+      row.appendChild(el("div", "rht-row-sub", b.lat.toFixed(4) + ", " + b.lon.toFixed(4) + " · radius " + (b.radiusMi || 0.12) + " mi" + (b.autoCluster ? " · auto dwell spot" : "")));
       var del = el("button", "rht-mini danger", "Remove");
       del.onclick = function () { businesses.splice(idx, 1); saveBiz(); render(); };
       row.appendChild(del);
@@ -464,7 +572,9 @@
 
   function boot() {
     mount();
-    if (meta.tracking) TripTracker.start(onPoint); // resume web logging
+    refreshAutoBiz(false); // re-cluster dwell businesses if points changed
+    seedFromTimeline();    // his auto-seed, only when the store is empty
+    if (meta.tracking) TripNative.start(onPoint); // resume logging
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
   else boot();
