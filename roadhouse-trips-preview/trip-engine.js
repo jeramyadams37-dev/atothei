@@ -9,6 +9,9 @@
    clusterDwellBusinesses() over ALL points (greedy centroid
    clustering), merged into the businesses list by the caller —
    a dwell spot IS a business, matched like any other.
+   Imports (convertImport) sniff Google Maps Timeline exports,
+   Takeout Location History / timelineObjects, his seed object
+   and raw point arrays, and convert them all to engine points.
 
    Rules ported from Jeramy's own Trip Toggle code — the REAL
    patched file (~/trip-toggle-ref/index-patched.html, received
@@ -278,9 +281,166 @@
           lat: Number(c.lat.toFixed(6)),
           lon: Number(c.lon.toFixed(6)),
           radiusMi: 0.08,
-          autoCluster: true
+          autoCluster: true,
+          pts: c.count
         };
       });
+  }
+
+  /* ---------- Google Timeline / Takeout import ----------
+     Everything a driver can export lands in ONE internal
+     shape — engine points [{lat, lon, t}] — via convertImport.
+     Sniffing order: Google Maps semanticSegments -> Takeout
+     locations (E7) -> Takeout timelineObjects -> his seed
+     object -> raw point array. Returns {format, label, points}
+     (points sorted by t, invalid rows dropped) or null when
+     the file matches none of these shapes. All on-device. */
+
+  /* "40.0835°, -89.7427°" -> {lat, lon} (or null). */
+  function parseLatLngStr(s) {
+    if (typeof s !== "string") return null;
+    var parts = s.replace(/°/g, "").split(",");
+    if (parts.length !== 2) return null;
+    var lat = parseFloat(parts[0]), lon = parseFloat(parts[1]);
+    if (!isFinite(lat) || !isFinite(lon)) return null;
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+    return { lat: lat, lon: lon };
+  }
+
+  /* A timestamp as ms epoch: a number (ms), a numeric string
+     (Takeout timestampMs), or an ISO string. */
+  function tsMs(v) {
+    if (typeof v === "number") return isFinite(v) ? v : NaN;
+    if (typeof v === "string") {
+      var s = v.trim();
+      if (/^-?\d+$/.test(s)) return parseInt(s, 10);
+      return Date.parse(s);
+    }
+    return NaN;
+  }
+  function okPoint(lat, lon, t) {
+    return isFinite(lat) && isFinite(lon) && isFinite(t) &&
+      lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+  }
+  function sortedPts(pts) {
+    return pts.filter(function (p) { return okPoint(p.lat, p.lon, p.t); })
+      .sort(function (a, b) { return a.t - b.t; });
+  }
+
+  /* Google Maps on-device Timeline export (current format):
+     movement lives in semanticSegments[].timelinePath entries
+     {point: "LAT°, LNG°", time}; visit/activity segments carry
+     no path points and are skipped. rawSignals positions ride
+     along when the file has them. */
+  function convertSemanticSegments(data) {
+    var pts = [];
+    (data.semanticSegments || []).forEach(function (seg) {
+      if (!seg || !Array.isArray(seg.timelinePath)) return;
+      seg.timelinePath.forEach(function (e) {
+        if (!e) return;
+        var ll = parseLatLngStr(e.point != null ? e.point : e.latLng);
+        var t = tsMs(e.time != null ? e.time : e.timestamp);
+        if (ll && isFinite(t)) pts.push({ lat: ll.lat, lon: ll.lon, t: t });
+      });
+    });
+    (Array.isArray(data.rawSignals) ? data.rawSignals : []).forEach(function (sig) {
+      var pos = sig && sig.position;
+      if (!pos) return;
+      var ll = parseLatLngStr(pos.LatLng != null ? pos.LatLng : pos.latLng);
+      var t = tsMs(pos.timestamp != null ? pos.timestamp : (sig && sig.timestamp));
+      if (ll && isFinite(t)) pts.push({ lat: ll.lat, lon: ll.lon, t: t });
+    });
+    return pts;
+  }
+
+  /* Google Takeout Location History (legacy): locations[]
+     with latitudeE7 / longitudeE7 (degrees x 1e7) and an ISO
+     or ms timestamp. */
+  function convertTakeoutLocations(data) {
+    var pts = [];
+    (data.locations || []).forEach(function (loc) {
+      if (!loc) return;
+      var lat = +loc.latitudeE7 / 1e7, lon = +loc.longitudeE7 / 1e7;
+      var t = tsMs(loc.timestamp != null ? loc.timestamp : loc.timestampMs);
+      if (okPoint(lat, lon, t)) pts.push({ lat: lat, lon: lon, t: t });
+    });
+    return pts;
+  }
+
+  /* Takeout Timeline monthly exports (timelineObjects):
+     activitySegment.simplePath.points carry E7 coords but no
+     individual times, so they are spread evenly between the
+     segment's start and end; a placeVisit contributes one
+     point at its location, mid-visit. Best effort: malformed
+     entries are skipped, never thrown. */
+  function segTimes(holder) {
+    var d = (holder && holder.duration) || holder || {};
+    return [tsMs(d.startTimestamp != null ? d.startTimestamp : d.startTimestampMs),
+            tsMs(d.endTimestamp != null ? d.endTimestamp : d.endTimestampMs)];
+  }
+  function convertTimelineObjects(data) {
+    var pts = [];
+    (data.timelineObjects || []).forEach(function (obj) {
+      if (!obj) return;
+      try {
+        var act = obj.activitySegment;
+        if (act) {
+          var path = act.simplePath && act.simplePath.points;
+          var at = segTimes(act);
+          if (Array.isArray(path) && path.length && isFinite(at[0])) {
+            var start = at[0], end = isFinite(at[1]) ? at[1] : at[0];
+            path.forEach(function (p, i) {
+              if (!p) return;
+              var lat = +p.latE7 / 1e7, lon = +p.lngE7 / 1e7;
+              var t = path.length === 1 ? Math.round((start + end) / 2)
+                : Math.round(start + (end - start) * i / (path.length - 1));
+              if (okPoint(lat, lon, t)) pts.push({ lat: lat, lon: lon, t: t });
+            });
+          }
+          return;
+        }
+        var pv = obj.placeVisit;
+        if (pv && pv.location) {
+          var lat2 = +pv.location.latitudeE7 / 1e7, lon2 = +pv.location.longitudeE7 / 1e7;
+          var pt = segTimes(pv);
+          var t2 = isFinite(pt[0]) && isFinite(pt[1]) ? Math.round((pt[0] + pt[1]) / 2)
+            : (isFinite(pt[0]) ? pt[0] : pt[1]);
+          if (okPoint(lat2, lon2, t2)) pts.push({ lat: lat2, lon: lon2, t: t2 });
+        }
+      } catch (e) { /* best effort: skip malformed objects */ }
+    });
+    return pts;
+  }
+
+  /* His raw point array: [{time, lat, lon}] — kept when lat/lon
+     are numbers and a time is present (his import filter). */
+  function convertRawArray(data) {
+    var pts = [];
+    (data || []).forEach(function (p) {
+      if (!p || typeof p.lat !== "number" || typeof p.lon !== "number" || p.time == null) return;
+      var t = tsMs(p.time);
+      if (okPoint(p.lat, p.lon, t)) pts.push({ lat: p.lat, lon: p.lon, t: t });
+    });
+    return pts;
+  }
+
+  /* Sniff + convert any supported import file to engine points. */
+  function convertImport(data) {
+    if (!data || typeof data !== "object") return null;
+    if (Array.isArray(data)) {
+      var raw = sortedPts(convertRawArray(data));
+      return raw.length ? { format: "points", label: "Trips file", points: raw } : null;
+    }
+    if (Array.isArray(data.semanticSegments))
+      return { format: "google-timeline", label: "Google Timeline", points: sortedPts(convertSemanticSegments(data)) };
+    if (Array.isArray(data.locations))
+      return { format: "takeout-locations", label: "Google Takeout", points: sortedPts(convertTakeoutLocations(data)) };
+    if (Array.isArray(data.timelineObjects))
+      return { format: "takeout-timeline", label: "Google Takeout", points: sortedPts(convertTimelineObjects(data)) };
+    var isSeed = Object.keys(data).some(function (k) { return Array.isArray(data[k]); });
+    if (isSeed)
+      return { format: "seed", label: "Trips history", points: sortedPts(seedToPoints(data)) };
+    return null;
   }
 
   var api = {
@@ -289,6 +449,7 @@
     dedup: dedup, processDay: processDay, processPoints: processPoints,
     parseSeed: parseSeed, seedToPoints: seedToPoints,
     clusterDwellBusinesses: clusterDwellBusinesses,
+    convertImport: convertImport, parseLatLngStr: parseLatLngStr,
     DEFAULT_BIZ: DEFAULT_BIZ, matchBusiness: matchBusiness,
     DRIFT_M: DRIFT_M, STILL_MS: STILL_MS, GAP_MS: GAP_MS, DWELL_MS: DWELL_MS
   };

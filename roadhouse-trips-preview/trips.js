@@ -11,7 +11,13 @@
    clusterDwellBusinesses() runs over all points and the results
    (autoCluster: true) are merged into the same businesses list,
    replacing prior auto entries and keeping manual ones. The
-   tracking flag + the auto-cluster signature live in
+   "Your stores" review lets the driver Rename / Keep a found
+   store (graduating it to a normal business) or Remove it —
+   removals are remembered by rounded coords in the meta store
+   so they never resurrect. Imports come through the engine's
+   convertImport: Google Maps Timeline exports, Takeout files,
+   his seed object and raw point arrays all land as points.
+   The tracking flag + the auto-cluster signature live in
    "roadhouse.trips.v1". EVERYTHING stays on this phone — trips,
    miles and tax figures are never sent anywhere (same rule as
    the rest of RoadHouse).
@@ -44,6 +50,7 @@
     businesses = E.DEFAULT_BIZ.map(function (b) { return { name: b.name, lat: b.lat, lon: b.lon, radiusMi: b.radiusMi }; });
   var meta = lsJson(META_KEY, { tracking: false, autoSig: "" });
   if (!meta || typeof meta !== "object") meta = { tracking: false, autoSig: "" };
+  if (!Array.isArray(meta.removedSpots)) meta.removedSpots = [];
   function savePoints() { lsSet(POINTS_KEY, points); }
   function saveBiz() { lsSet(BIZ_KEY, businesses); }
   function saveMeta() { lsSet(META_KEY, meta); }
@@ -61,9 +68,35 @@
     var eng = points.map(function (p) { return { lat: p.lat, lon: p.lon, t: Date.parse(p.time) }; })
       .filter(function (p) { return isFinite(p.t); })
       .sort(function (a, b) { return a.t - b.t; });
-    var auto = E.clusterDwellBusinesses(eng);
+    var auto = E.clusterDwellBusinesses(eng).filter(function (b) {
+      // A store the driver removed stays removed: fresh clusters
+      // landing on a remembered spot (rounded coords, tolerant
+      // of centroid drift) are dropped...
+      for (var i = 0; i < meta.removedSpots.length; i++) {
+        var r = meta.removedSpots[i];
+        if (E.haversineMi(b.lat, b.lon, r.lat, r.lon) <= 0.06) return false;
+      }
+      // ...and a cluster already kept or named as a manual
+      // business (defaults included) is not duplicated by a
+      // fresh auto entry at the same place.
+      return !businesses.some(function (m) {
+        return !m.autoCluster && E.haversineMi(b.lat, b.lon, m.lat, m.lon) <= (b.radiusMi || 0.08);
+      });
+    });
     businesses = businesses.filter(function (b) { return !b.autoCluster; }).concat(auto);
     saveBiz(); saveMeta();
+  }
+
+  /* Removing a found store is remembered by its rounded
+     coordinates, so re-imports and re-clustering never bring
+     it back. Manual pins and the default businesses are never
+     recorded — removing those is just a list edit. */
+  function recordRemoval(b) {
+    var spot = { lat: Number(b.lat.toFixed(4)), lon: Number(b.lon.toFixed(4)) };
+    var dup = meta.removedSpots.some(function (r) {
+      return E.haversineMi(spot.lat, spot.lon, r.lat, r.lon) <= 0.06;
+    });
+    if (!dup) { meta.removedSpots.push(spot); saveMeta(); }
   }
 
   /* Derived days, cached on a points signature. */
@@ -212,12 +245,26 @@
     else businesses.push({ name: name, lat: lat, lon: lon, radiusMi: 0.12 });
     saveBiz(); render();
   }
-  function renameBiz(b) {
-    var name = window.prompt("Business name:", b.name);
-    if (name == null) return;
-    name = name.trim();
-    if (!name) return;
-    b.name = name;
+  /* Stores review actions. Keep (and Rename) graduate a found
+     store into a normal business: the autoCluster flag comes
+     off, so it survives re-clustering and is never duplicated
+     by a fresh auto entry. Remove drops it and remembers the
+     spot (recordRemoval) so it never comes back. */
+  function keepBiz(b, rename) {
+    if (rename) {
+      var name = window.prompt("Store name:", b.name);
+      if (name == null) return;
+      name = name.trim();
+      if (!name) return;
+      b.name = name;
+    }
+    delete b.autoCluster;
+    saveBiz(); render();
+  }
+  function removeAutoBiz(b) {
+    recordRemoval(b);
+    var i = businesses.indexOf(b);
+    if (i >= 0) businesses.splice(i, 1);
     saveBiz(); render();
   }
 
@@ -253,63 +300,65 @@
   }
 
   /* ---------------- import ----------------
-     His file-picker import, both shapes, from the patched file:
-       - a raw array of {time, lat, lon} points (kept when lat/lon
-         are numbers and time is present), or
-       - the day-keyed seed object {"YYYY-MM-DD": [[lat, lon,
-         "HH:MM"], ...]} (timeline_seed.json).
-     File import APPENDS (concatenates), like his; exact duplicate
-     fixes already stored are skipped so re-importing the same
-     file doesn't double the history. His auto-seed path is the
-     opposite: it REPLACES, and only runs when storage is empty
-     (see seedFromTimeline below). After either path, the auto
-     dwell businesses are re-clustered and merged, as in his
-     seedFromTimeline(). */
+     One door for every file a driver can bring: the engine's
+     convertImport sniffs the shape — a Google Maps Timeline
+     export (semanticSegments), a Google Takeout Location
+     History (E7 locations) or Timeline (timelineObjects), his
+     day-keyed seed object, or a raw [{time, lat, lon}] array —
+     and converts it to points. File import APPENDS, like his;
+     exact duplicate fixes already stored are skipped so
+     re-importing the same file doesn't double the history.
+     His auto-seed path is the opposite: it REPLACES, and only
+     runs when storage is empty (see seedFromTimeline below).
+     After any successful import the dwell businesses are
+     re-clustered over the full history and merged, so the
+     "Your stores" review below lists every store found. A
+     file that matches nothing changes nothing. */
   var importMsg = "";
+  var storesMsg = "";
   function appendPoints(incoming) {
     var seen = {};
     points.forEach(function (p) { seen[p.time + "|" + p.lat + "|" + p.lon] = true; });
-    var added = 0;
+    var added = 0, daySet = {};
     incoming.forEach(function (p) {
       var key = p.time + "|" + p.lat + "|" + p.lon;
       if (seen[key]) return;
       seen[key] = true;
       points.push(p);
       added++;
+      daySet[E.dateKey(Date.parse(p.time))] = true;
     });
     points.sort(function (a, b) { return Date.parse(a.time) - Date.parse(b.time); });
     savePoints();
-    return added;
+    return { added: added, days: Object.keys(daySet).length };
   }
   function importFile(file) {
     var rd = new FileReader();
     rd.onload = function () {
-      try {
-        var data = JSON.parse(rd.result);
-        var incoming = [], dayCount = 0;
-        if (Array.isArray(data)) {
-          data.forEach(function (p) {
-            if (p && typeof p.lat === "number" && typeof p.lon === "number" && p.time)
-              incoming.push({ time: p.time, lat: p.lat, lon: p.lon });
-          });
-        } else if (data && typeof data === "object") {
-          dayCount = Object.keys(data).length;
-          E.seedToPoints(data).forEach(function (p) {
-            incoming.push({ time: new Date(p.t).toISOString(), lat: p.lat, lon: p.lon });
-          });
-        }
-        var added = appendPoints(incoming);
-        refreshAutoBiz(true);
-        importMsg = "Imported " + added + " fixes" +
-          (dayCount ? " across " + dayCount + " day" + (dayCount === 1 ? "" : "s") : "") +
-          " — history merged on this phone.";
-        var keys = Object.keys(getDays()).sort();
-        if (keys.length) cursor = keys[keys.length - 1];
+      var data;
+      try { data = JSON.parse(rd.result); }
+      catch (e) {
+        importMsg = "That file doesn't look like a Google Timeline export or a trips file.";
         render();
-      } catch (e) {
-        importMsg = "Import failed: " + e.message;
-        render();
+        return;
       }
+      var conv = E.convertImport(data);
+      if (!conv || !conv.points.length) {
+        importMsg = "That file doesn't look like a Google Timeline export or a trips file.";
+        render();
+        return;
+      }
+      var incoming = conv.points.map(function (p) {
+        return { time: new Date(p.t).toISOString(), lat: p.lat, lon: p.lon };
+      });
+      var res = appendPoints(incoming);
+      refreshAutoBiz(true);
+      importMsg = "Imported " + conv.label + ": " + res.added.toLocaleString() +
+        " points · " + res.days + " day" + (res.days === 1 ? "" : "s") +
+        " — your stores are listed below.";
+      var keys = Object.keys(getDays()).sort();
+      if (keys.length) cursor = keys[keys.length - 1];
+      render();
     };
     rd.readAsText(file);
   }
@@ -456,21 +505,33 @@
       });
     }
 
-    /* Dwell spots — his model: the autoCluster businesses
-       (clusterDwellBusinesses over all points), living in the
-       same businesses list and matched like any business. */
-    var sc = card("Dwell Spots");
-    var autos = businesses.filter(function (b) { return b.autoCluster; });
-    if (!autos.length) {
-      sc.appendChild(el("div", "rht-line dim", "No dwell spots yet — 8+ fixes within ~100 m of one place become a spot after import."));
-    } else {
+    /* Your stores — the stores review: every dwell cluster
+       found in the FULL point history (his
+       clusterDwellBusinesses, living in the businesses list
+       as autoCluster entries), ranked by how many fixes
+       landed there. Rename / Keep graduate a store into a
+       normal business; Remove drops it for good. */
+    var autos = businesses.filter(function (b) { return b.autoCluster; })
+      .slice().sort(function (a, b2) { return (b2.pts || 0) - (a.pts || 0); });
+    if (autos.length) {
+      var sc = card("Your stores");
+      sc.id = "rht-stores";
+      sc.appendChild(el("div", "rht-note", "Found in your trip history — name them so your trips tag themselves."));
       autos.forEach(function (b) {
         var row = el("div", "rht-row");
         row.appendChild(el("div", "rht-row-main", "📍 " + b.name));
-        row.appendChild(el("div", "rht-row-sub", b.lat.toFixed(4) + ", " + b.lon.toFixed(4) + " · auto dwell spot · radius " + (b.radiusMi || 0.08) + " mi"));
-        var nb = el("button", "rht-mini", "Rename");
-        nb.onclick = function () { renameBiz(b); };
-        row.appendChild(nb);
+        row.appendChild(el("div", "rht-row-sub",
+          (b.pts ? b.pts.toLocaleString() + " points here · " : "") +
+          b.lat.toFixed(4) + ", " + b.lon.toFixed(4)));
+        var acts = el("div", "rht-actions");
+        var rb = el("button", "rht-mini", "Rename");
+        rb.onclick = function () { keepBiz(b, true); };
+        var kb = el("button", "rht-mini", "Keep");
+        kb.onclick = function () { keepBiz(b, false); };
+        var db = el("button", "rht-mini danger", "Remove");
+        db.onclick = function () { removeAutoBiz(b); };
+        acts.appendChild(rb); acts.appendChild(kb); acts.appendChild(db);
+        row.appendChild(acts);
         sc.appendChild(row);
       });
     }
@@ -482,22 +543,47 @@
       row.appendChild(el("div", "rht-row-main", b.name));
       row.appendChild(el("div", "rht-row-sub", b.lat.toFixed(4) + ", " + b.lon.toFixed(4) + " · radius " + (b.radiusMi || 0.12) + " mi" + (b.autoCluster ? " · auto dwell spot" : "")));
       var del = el("button", "rht-mini danger", "Remove");
-      del.onclick = function () { businesses.splice(idx, 1); saveBiz(); render(); };
+      del.onclick = function () {
+        if (b.autoCluster) recordRemoval(b);
+        businesses.splice(idx, 1); saveBiz(); render();
+      };
       row.appendChild(del);
       bz.appendChild(row);
     });
     var pin = el("button", "rht-btn ghost", "+ Pin Last Fix as Business");
     pin.onclick = pinLastFix;
     bz.appendChild(pin);
+    var find = el("button", "rht-btn ghost", "Find stores in my history");
+    find.onclick = function () {
+      refreshAutoBiz(true);
+      storesMsg = businesses.some(function (b) { return b.autoCluster; })
+        ? "" : "No new stores found — places you stop at often will show up here.";
+      render();
+      if (!storesMsg) {
+        var scEl = document.getElementById("rht-stores");
+        if (scEl) scEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    };
+    bz.appendChild(find);
+    if (storesMsg) bz.appendChild(el("div", "rht-line", storesMsg));
 
     /* Import / export */
     var ic = card("History & Reports");
-    var imp = el("button", "rht-btn accent", "Import history (timeline_seed.json)");
+    var imp = el("button", "rht-btn accent", "Import history");
     var fileInp = el("input"); fileInp.type = "file"; fileInp.accept = ".json,application/json"; fileInp.style.display = "none";
     fileInp.onchange = function () { if (fileInp.files && fileInp.files[0]) importFile(fileInp.files[0]); fileInp.value = ""; };
     imp.onclick = function () { fileInp.click(); };
     ic.appendChild(imp); ic.appendChild(fileInp);
     if (importMsg) ic.appendChild(el("div", "rht-line", importMsg));
+    var help = el("details", "rht-details");
+    help.appendChild(el("summary", null, "How to bring in your Google history"));
+    var steps = el("div", "rht-steps");
+    steps.appendChild(el("div", "rht-line", "1. On your phone, open Settings → Location → Location services → Timeline → Export Timeline data, and save the file."));
+    steps.appendChild(el("div", "rht-line", "2. Come back here, tap Import history above, and pick that file."));
+    steps.appendChild(el("div", "rht-line", "3. That's it — your trips and stores build themselves."));
+    steps.appendChild(el("div", "rht-note", "Older backup? You can also download your Timeline at takeout.google.com and import the file from there."));
+    help.appendChild(steps);
+    ic.appendChild(help);
     var e1 = el("button", "rht-btn ghost", "Export points CSV (time, lat, lon, business)");
     e1.onclick = exportPointsCsv;
     ic.appendChild(e1);
@@ -543,6 +629,10 @@
       ".rht-mini.danger{border-color:var(--warn,#e5484d);color:var(--warn,#e5484d)}" +
       ".rht-dayrow{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:11px 4px;border:0;border-bottom:1px solid var(--border,#343a44);background:none;color:var(--text,#f3ead8);font-size:15px;cursor:pointer}" +
       ".rht-dayrow-n{color:var(--dim,#a89a83);font-size:13px}" +
+      ".rht-actions{display:flex;gap:6px;flex-wrap:wrap}" +
+      ".rht-details{margin:10px 0;border:1px solid var(--border,#343a44);border-radius:10px;padding:10px 12px;background:var(--surface-2,#262b33)}" +
+      ".rht-details summary{font-size:15px;font-weight:600;cursor:pointer;padding:4px 0}" +
+      ".rht-steps{margin-top:8px;display:flex;flex-direction:column;gap:6px}" +
       ".rht-btn{display:block;width:100%;margin:6px 0;padding:12px;border-radius:10px;font-size:15px;min-height:48px;cursor:pointer;border:1px solid var(--border,#343a44)}" +
       ".rht-btn.accent{background:var(--accent,#ffb02e);color:var(--accent-ink,#1a1408);border-color:var(--accent,#ffb02e);font-weight:700}" +
       ".rht-btn.ghost{background:var(--surface-2,#262b33);color:var(--text,#f3ead8)}";
