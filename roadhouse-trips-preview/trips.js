@@ -21,6 +21,8 @@
    names the top 30 found stores from OpenStreetMap (Overpass,
    Nominatim fallback; results cached in the meta store) —
    the only network this feature ever makes, and only on tap.
+   The lookup casts a wider net for big clusters and never
+   accepts a bare road name as a store; see the naming section.
    Imports come through the engine's
    convertImport: Google Maps Timeline exports, Takeout files,
    his seed object and raw point arrays all land as points.
@@ -340,18 +342,33 @@
      "Name my stores" is a button the driver taps — never
      automatic. For the top NAME_TOP pending auto clusters by
      points it asks OpenStreetMap for the nearest named place:
-     an Overpass query for named POIs within ~150 m first
-     (shop / amenity / leisure preferred, nearest wins), with a
-     Nominatim reverse geocode as fallback. Requests run one
-     at a time with a polite pause. Every answer — including
-     "no name found" — is cached in meta.nameCache by rounded
-     coordinates, so a spot is never looked up twice; a network
-     failure caches nothing and can be retried later. A named
-     store graduates (engine graduateNamedStore): it keeps the
-     name through re-clustering, and a second cluster resolving
-     to the same name within 0.25 mi merges into it. Only the
-     spot coordinates leave the phone, only on this tap. */
+     an Overpass query for named POIs first, with a Nominatim
+     reverse geocode as fallback. The Overpass radius is 150 m,
+     or 300 m for a cluster with >= 1,000 points — a big
+     store's parking-lot centroid can sit farther than 150 m
+     from the store's mapped point (his biggest work cluster,
+     39k points, came back unnamed at 150 m). Within the
+     radius, the nearest tagged POI (shop / amenity / leisure
+     / tourism) beats any closer untagged result, and a bare
+     road name is never accepted as a store — neither an
+     Overpass way tagged only highway, nor a Nominatim
+     highway/road answer ("East Sangamon Street" is a street,
+     not a store); the spot counts as unnamed. Requests run
+     one at a time with a polite pause. Answers are cached in
+     meta.nameCache by rounded coordinates, stamped with
+     NAME_CACHE_VER: a found name is cached forever, but a
+     "no name found" answer cached under an older version is
+     re-asked ONCE under the current version — the lookup
+     rules improved, so an old miss is not proof nothing is
+     there — and only ever on a tap, never automatically; a
+     network failure caches nothing and can be retried later.
+     A named store graduates (engine graduateNamedStore): it
+     keeps the name through re-clustering, and a second
+     cluster resolving to the same name within 0.25 mi merges
+     into it. Only the spot coordinates leave the phone, only
+     on this tap. */
   var NAME_TOP = 30;
+  var NAME_CACHE_VER = 2;
   var namingBusy = false;
   var nameMsg = "";
   function autosSorted() {
@@ -369,10 +386,16 @@
       return r.json();
     });
   }
-  function overpassName(lat, lon) {
+  /* A named element that is only a road (highway tag, no
+     place tags at all) is a street name, not a store. */
+  function isRoadOnly(tags) {
+    return !!(tags && tags.highway && !tags.shop && !tags.amenity &&
+      !tags.leisure && !tags.tourism);
+  }
+  function overpassName(lat, lon, radiusM) {
     var q = "[out:json][timeout:15];(" +
-      'node["name"](around:150,' + lat + "," + lon + ");" +
-      'way["name"](around:150,' + lat + "," + lon + "));out center 60;";
+      'node["name"](around:' + radiusM + "," + lat + "," + lon + ");" +
+      'way["name"](around:' + radiusM + "," + lat + "," + lon + "));out center 60;";
     return osmJson("https://overpass-api.de/api/interpreter", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -381,10 +404,11 @@
       var best = null, bestScore = Infinity;
       ((data && data.elements) || []).forEach(function (e) {
         if (!e || !e.tags || !e.tags.name) return;
+        if (isRoadOnly(e.tags)) return; // a street is not a store
         var elat = e.lat != null ? e.lat : (e.center && e.center.lat);
         var elon = e.lon != null ? e.lon : (e.center && e.center.lon);
         if (elat == null || elon == null) return;
-        var poi = (e.tags.shop || e.tags.amenity || e.tags.leisure) ? 0 : 1000;
+        var poi = (e.tags.shop || e.tags.amenity || e.tags.leisure || e.tags.tourism) ? 0 : 1000;
         var score = poi + E.haversineMi(lat, lon, elat, elon);
         if (score < bestScore) { bestScore = score; best = String(e.tags.name); }
       });
@@ -394,11 +418,23 @@
   function nominatimName(lat, lon) {
     return osmJson("https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=" +
       lat + "&lon=" + lon + "&zoom=18").then(function (d) {
-        return d && d.name ? String(d.name) : null;
+        if (!d || !d.name) return null;
+        // When no place is mapped there, Nominatim answers
+        // with the street itself — class/category "highway",
+        // or an addresstype of "road". A named business ON
+        // that road still counts: it comes back as its own
+        // place result, not as the road.
+        var cls = d.category || d["class"];
+        if (cls === "highway" || d.addresstype === "road") return null;
+        return String(d.name);
       });
   }
-  function lookupStoreName(lat, lon) {
-    return overpassName(lat, lon).then(function (n) {
+  function lookupStoreName(lat, lon, pts) {
+    // Big clusters get the wide net: their centroid is a
+    // parking-lot average and can sit well over 150 m from
+    // the store's mapped point.
+    var radiusM = (pts || 0) >= 1000 ? 300 : 150;
+    return overpassName(lat, lon, radiusM).then(function (n) {
       if (n) return { name: n, src: "overpass", usedNominatim: false };
       return nominatimName(lat, lon).then(function (n2) {
         return { name: n2, src: n2 ? "nominatim" : null, usedNominatim: true };
@@ -434,7 +470,11 @@
       setNameProgress("Naming stores… " + i + "/" + total);
       var key = b.lat.toFixed(4) + "," + b.lon.toFixed(4);
       var cached = meta.nameCache[key];
-      if (cached) {
+      // A found name is cached forever. A "no name" answer is
+      // trusted only at the current cache version — one left
+      // behind by older lookup rules falls through and is
+      // re-asked once, here on this tap, then re-stamped.
+      if (cached && (cached.name || (cached.v || 1) >= NAME_CACHE_VER)) {
         if (cached.name) {
           var r = E.graduateNamedStore(businesses, b, cached.name);
           if (r.merged) merged++; else named++;
@@ -443,8 +483,8 @@
         setTimeout(step, 30);
         return;
       }
-      lookupStoreName(b.lat, b.lon).then(function (res) {
-        meta.nameCache[key] = { name: res.name, src: res.src };
+      lookupStoreName(b.lat, b.lon, b.pts).then(function (res) {
+        meta.nameCache[key] = { name: res.name, src: res.src, v: NAME_CACHE_VER };
         saveMeta();
         if (res.name) {
           var r2 = E.graduateNamedStore(businesses, b, res.name);
@@ -472,9 +512,13 @@
      signature: the biggest pending cluster whose points are
      majority overnight. A chip on its review row only —
      "Name it Home" graduates it flagged as home, and home is
-     excluded from Business Highlights (it is not a store). */
+     excluded from Business Highlights (it is not a store).
+     Once any business is flagged home the suggestion retires
+     entirely — his real run named Home correctly, then got a
+     "Looks like home" chip on a second cluster. */
   var homeCache = null, homeSig = "";
   function getHomeCandidate() {
+    if (businesses.some(function (b) { return b.home; })) return null;
     var autos = businesses.filter(function (b) { return b.autoCluster; });
     if (!autos.length || !points.length) return null;
     var sig = pointsSig() + "#" + autos.map(function (b) { return b.lat + "," + b.lon; }).join("|");
